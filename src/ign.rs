@@ -10,6 +10,10 @@ use std::time::Duration;
 
 const EARTH: f64 = 6378137.0;
 const PIXEL: f64 = 0.5;
+/// Côté maximal d'une image demandée à l'IGN ; au-delà, l'emprise est découpée.
+const TILE: usize = 4096;
+/// Images demandées en même temps.
+const PARALLEL: usize = 4;
 
 /// Emprise géographique en degrés.
 #[derive(Clone, Copy, Debug)]
@@ -54,7 +58,8 @@ pub fn download(url: &str) -> Result<Vec<u8>> {
         let body = AGENT.get(url).call().and_then(|mut r| r.body_mut().with_config().limit(200 << 20).read_to_vec());
         match body {
             Ok(data) => return Ok(data),
-            Err(e @ ureq::Error::StatusCode(400..500)) => return Err(e.into()),
+            // 429 : trop de demandes à la fois, on réessaie.
+            Err(e @ ureq::Error::StatusCode(400..429 | 430..500)) => return Err(e.into()),
             Err(e) => last = Some(e),
         }
     }
@@ -149,11 +154,46 @@ pub fn openstreetmap(query: &str) -> Result<Value> {
     valid(&data).ok_or_else(|| "réponse OpenStreetMap illisible".into())
 }
 
+/// Côté, en degrés, au-delà duquel un serveur Overpass n'a plus le temps de répondre.
+const OSM_TILE: f64 = 0.03;
+
+fn tiles(b: Bounds) -> Vec<Bounds> {
+    let count = |span: f64| (span / OSM_TILE).ceil().max(1.) as usize;
+    let (nx, ny) = (count(b.lon1 - b.lon0), count(b.lat1 - b.lat0));
+    let (w, h) = ((b.lon1 - b.lon0) / nx as f64, (b.lat1 - b.lat0) / ny as f64);
+    (0..ny)
+        .flat_map(|j| (0..nx).map(move |i| (i as f64, j as f64)))
+        .map(|(i, j)| Bounds {
+            lon0: b.lon0 + i * w,
+            lat0: b.lat0 + j * h,
+            lon1: b.lon0 + (i + 1.) * w,
+            lat1: b.lat0 + (j + 1.) * h,
+        })
+        .collect()
+}
+
+/// Requête OpenStreetMap sur une grande emprise, morceau par morceau ; chaque objet n'apparaît qu'une fois.
+pub fn openstreetmap_tiles(b: Bounds, query: &dyn Fn(Bounds) -> String) -> Result<Value> {
+    let tiles = tiles(b);
+    if let [only] = tiles[..] {
+        return openstreetmap(&query(only));
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut elements = Vec::new();
+    for tile in tiles {
+        let mut answer = openstreetmap(&query(tile))?;
+        if let Some(Value::Array(found)) = answer.get_mut("elements").map(Value::take) {
+            let new = |e: &Value| seen.insert((e["type"].as_str().map(str::to_string), e["id"].as_u64()));
+            elements.extend(found.into_iter().filter(new));
+        }
+    }
+    Ok(serde_json::json!({ "elements": elements }))
+}
+
 /// Position d'une adresse ou d'un couple « lat, lon », en longitude / latitude.
 pub fn locate(query: &str) -> Result<[f64; 2]> {
-    let numbers: Vec<f64> = query.split([',', ' ']).filter_map(|s| s.parse().ok()).collect();
-    if let [lat, lon] = numbers[..] {
-        return Ok([lon, lat]);
+    if let Some(at) = coordinates(query) {
+        return Ok(at);
     }
     let mut response =
         AGENT.get("https://data.geopf.fr/geocodage/search").query("q", query).query("limit", "1").call()?;
@@ -162,21 +202,97 @@ pub fn locate(query: &str) -> Result<[f64; 2]> {
     Ok([c[0].as_f64().ok_or("adresse introuvable")?, c[1].as_f64().ok_or("adresse introuvable")?])
 }
 
+/// « lat, lon » et rien d'autre : « 10 rue Lepic 75018 » reste une adresse.
+fn coordinates(query: &str) -> Option<[f64; 2]> {
+    let words = query.split([',', ' ']).filter(|s| !s.is_empty());
+    let numbers: Vec<f64> = words.map(str::parse).collect::<std::result::Result<_, _>>().ok()?;
+    match numbers[..] {
+        [lat, lon] if (-90. ..=90.).contains(&lat) && (-180. ..=180.).contains(&lon) => Some([lon, lat]),
+        _ => None,
+    }
+}
+
+/// Morceau d'une grande image : position et taille en pixels.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Part {
+    x: usize,
+    y: usize,
+    w: usize,
+    h: usize,
+}
+
+fn parts(width: usize, height: usize) -> Vec<Part> {
+    let mut out = Vec::new();
+    for y in (0..height).step_by(TILE) {
+        for x in (0..width).step_by(TILE) {
+            out.push(Part { x, y, w: TILE.min(width - x), h: TILE.min(height - y) });
+        }
+    }
+    out
+}
+
+/// Demande une image WMS morceau par morceau et remet chaque pixel à sa place.
+/// `decode` rend les octets bruts d'un morceau, `bytes` octets par pixel.
+fn mosaic(
+    request: &str,
+    format: &str,
+    [x0, y1]: [f64; 2],
+    px: f64,
+    [width, height]: [usize; 2],
+    bytes: usize,
+    decode: &(dyn Fn(Vec<u8>) -> Result<Vec<u8>> + Sync),
+) -> Result<Vec<u8>> {
+    let all = parts(width, height);
+    let load = |p: &Part| -> Result<Vec<u8>> {
+        let (left, top) = (x0 + p.x as f64 * px, y1 - p.y as f64 * px);
+        let (right, bottom) = (left + p.w as f64 * px, top - p.h as f64 * px);
+        let raw = decode(fetch(&format!(
+            "{request}&BBOX={left},{bottom},{right},{top}&WIDTH={}&HEIGHT={}&FORMAT={format}",
+            p.w, p.h
+        ))?)?;
+        if raw.len() != p.w * p.h * bytes {
+            return Err("image IGN incomplète".into());
+        }
+        Ok(raw)
+    };
+    if let [only] = all[..] {
+        return load(&only);
+    }
+    let mut out = vec![0; width * height * bytes];
+    for group in all.chunks(PARALLEL) {
+        let loaded: Vec<Result<Vec<u8>>> = std::thread::scope(|s| {
+            let jobs: Vec<_> = group.iter().map(|p| s.spawn(|| load(p))).collect();
+            jobs.into_iter().map(|j| j.join().unwrap_or_else(|e| std::panic::resume_unwind(e))).collect()
+        });
+        for (p, raw) in group.iter().zip(loaded) {
+            for (row, line) in raw?.chunks_exact(p.w * bytes).enumerate() {
+                let at = ((p.y + row) * width + p.x) * bytes;
+                out[at..at + line.len()].copy_from_slice(line);
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// Grille LiDAR HD : `MNT` (sol) ou `MNS` (dessus de tout), à 50 cm.
 pub fn lidar(kind: &str, b: Bounds) -> Result<Raster> {
     let [x0, y0] = mercator(b.lon0, b.lat0);
     let [x1, y1] = mercator(b.lon1, b.lat1);
     let px = PIXEL / ((b.lat0 + b.lat1) / 2.).to_radians().cos();
     let (width, height) = (((x1 - x0) / px).ceil() as usize, ((y1 - y0) / px).ceil() as usize);
-    let (x1, y0) = (x0 + width as f64 * px, y1 - height as f64 * px);
-    let raw = fetch(&format!(
-        "https://data.geopf.fr/wms-r/wms?SERVICE=WMS&VERSION=1.3.0&REQUEST=GetMap\
-         &LAYERS=IGNF_LIDAR-HD_{kind}_ELEVATION.ELEVATIONGRIDCOVERAGE.WGS84G&STYLES=&CRS=EPSG:3857\
-         &BBOX={x0},{y0},{x1},{y1}&WIDTH={width}&HEIGHT={height}&FORMAT=image/x-bil;bits=32"
-    ))?;
-    if raw.len() != width * height * 4 {
-        return Err(format!("grille {kind} incomplète").into());
-    }
+    let raw = mosaic(
+        &format!(
+            "https://data.geopf.fr/wms-r/wms?SERVICE=WMS&VERSION=1.3.0&REQUEST=GetMap\
+             &LAYERS=IGNF_LIDAR-HD_{kind}_ELEVATION.ELEVATIONGRIDCOVERAGE.WGS84G&STYLES=&CRS=EPSG:3857"
+        ),
+        "image/x-bil;bits=32",
+        [x0, y1],
+        px,
+        [width, height],
+        4,
+        &Ok,
+    )
+    .map_err(|e| format!("grille {kind} : {e}"))?;
     let data = raw.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
     Ok(Raster { x0, y1, px, width, height, data })
 }
@@ -195,12 +311,21 @@ pub fn picture(layer: &str, b: Bounds, size: f64) -> Result<Picture> {
     let [x1, y1] = mercator(b.lon1, b.lat1);
     let px = size / ((b.lat0 + b.lat1) / 2.).to_radians().cos();
     let (width, height) = (((x1 - x0) / px).ceil(), ((y1 - y0) / px).ceil());
-    let (x1, y0) = (x0 + width * px, y1 - height * px);
-    let raw = fetch(&format!(
-        "https://data.geopf.fr/wms-r/wms?SERVICE=WMS&VERSION=1.3.0&REQUEST=GetMap&LAYERS={layer}&STYLES=\
-         &CRS=EPSG:3857&BBOX={x0},{y0},{x1},{y1}&WIDTH={width}&HEIGHT={height}&FORMAT=image/png"
-    ))?;
-    Ok(Picture { x0, y1, px, image: image::load_from_memory(&raw)?.to_rgb8() })
+    let (width, height) = (width as usize, height as usize);
+    let raw = mosaic(
+        &format!(
+            "https://data.geopf.fr/wms-r/wms?SERVICE=WMS&VERSION=1.3.0&REQUEST=GetMap&LAYERS={layer}&STYLES=\
+             &CRS=EPSG:3857"
+        ),
+        "image/png",
+        [x0, y1],
+        px,
+        [width, height],
+        3,
+        &|data| Ok(image::load_from_memory(&data)?.to_rgb8().into_raw()),
+    )?;
+    let image = image::RgbImage::from_raw(width as u32, height as u32, raw).ok_or("image IGN incomplète")?;
+    Ok(Picture { x0, y1, px, image })
 }
 
 impl Picture {
@@ -234,16 +359,27 @@ impl Raster {
 /// Bâtiments d'une couche WFS dans l'emprise.
 pub fn buildings(layer: &str, b: Bounds) -> Result<Vec<Footprint>> {
     const PAGE: usize = 5000;
-    let raw = fetch(&format!(
-        "https://data.geopf.fr/wfs/ows?SERVICE=WFS&VERSION=2.0.0&REQUEST=GetFeature\
-         &OUTPUTFORMAT=application/json&SRSNAME=EPSG:4326&COUNT={PAGE}&TYPENAMES={layer}\
-         &BBOX={},{},{},{},urn:ogc:def:crs:EPSG::4326",
-        b.lat0, b.lon0, b.lat1, b.lon1
-    ))?;
-    let json: Value = serde_json::from_slice(&raw)?;
-    let features = json["features"].as_array().ok_or("réponse WFS inattendue")?;
-    if features.len() >= PAGE {
-        return Err("trop de bâtiments, réduis la zone".into());
+    let mut features = Vec::new();
+    for page in 0.. {
+        let mut url = format!(
+            "https://data.geopf.fr/wfs/ows?SERVICE=WFS&VERSION=2.0.0&REQUEST=GetFeature\
+             &OUTPUTFORMAT=application/json&SRSNAME=EPSG:4326&COUNT={PAGE}&TYPENAMES={layer}\
+             &BBOX={},{},{},{},urn:ogc:def:crs:EPSG::4326",
+            b.lat0, b.lon0, b.lat1, b.lon1
+        );
+        // La première page garde son adresse, donc le cache déjà sur disque.
+        if page > 0 {
+            url += &format!("&STARTINDEX={}", page * PAGE);
+        }
+        let mut json: Value = serde_json::from_slice(&fetch(&url)?)?;
+        let Some(Value::Array(found)) = json.get_mut("features").map(Value::take) else {
+            return Err("réponse WFS inattendue".into());
+        };
+        let full = found.len() >= PAGE;
+        features.extend(found);
+        if !full {
+            break;
+        }
     }
     let ring = |r: &Value| -> Vec<[f64; 2]> {
         r.as_array().into_iter().flatten().filter_map(|c| Some([c[0].as_f64()?, c[1].as_f64()?])).collect()
@@ -267,4 +403,25 @@ pub fn buildings(layer: &str, b: Bounds) -> Result<Vec<Footprint>> {
             }
         })
         .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn une_adresse_n_est_pas_une_position() {
+        assert_eq!(coordinates("48.8862, 2.3385"), Some([2.3385, 48.8862]));
+        assert_eq!(coordinates("48.8862 2.3385"), Some([2.3385, 48.8862]));
+        assert_eq!(coordinates("10 rue Lepic 75018"), None);
+        assert_eq!(coordinates("10 75001"), None);
+    }
+
+    #[test]
+    fn les_morceaux_couvrent_toute_l_image() {
+        assert_eq!(parts(800, 600), [Part { x: 0, y: 0, w: 800, h: 600 }]);
+        let all = parts(2 * TILE + 5, TILE + 1);
+        assert_eq!(all.len(), 6);
+        assert_eq!(all.iter().map(|p| p.w * p.h).sum::<usize>(), (2 * TILE + 5) * (TILE + 1));
+    }
 }

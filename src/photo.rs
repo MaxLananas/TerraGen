@@ -1,7 +1,7 @@
 //! Façades lues sur les photos de rue libres de Panoramax : les vues à 360° sont recalées en comparant leur
 //! ligne de toits à celle du LiDAR, puis redressées sur chaque mur.
 
-use crate::Result;
+use crate::{Result, par};
 use crate::ign::{self, Bounds, Raster};
 use crate::palette::{Lab, from_srgb};
 use image::RgbImage;
@@ -54,11 +54,11 @@ impl Relief {
         let [x0, y0] = frame.flat([b.lon0, b.lat0]);
         let [x1, y1] = frame.flat([b.lon1, b.lat1]);
         let (w, h) = (((x1 - x0) / STEP) as usize, ((y1 - y0) / STEP) as usize);
-        let at = |k: usize| {
+        let at = &|k: usize| {
             let g = frame.geo([x0 + ((k % w) as f64 + 0.5) * STEP, y0 + ((k / w) as f64 + 0.5) * STEP]);
             raster.sample(g[0], g[1]).map_or(f32::NAN, |v| v as f32)
         };
-        Relief { x0, y0, w, h, data: (0..w * h).map(at).collect() }
+        Relief { x0, y0, w, h, data: par::map(w * h, at) }
     }
 
     fn at(&self, x: f64, y: f64) -> Option<f64> {
@@ -150,7 +150,7 @@ fn search(b: Bounds, depth: usize, out: &mut HashMap<String, Value>) -> Result<(
     );
     let json: Value = serde_json::from_slice(&ign::fetch(&url)?)?;
     let found = json["features"].as_array().ok_or("réponse Panoramax illisible")?;
-    if found.len() >= PAGE && depth < 4 {
+    if found.len() >= PAGE && depth < 9 {
         let (lon, lat) = ((b.lon0 + b.lon1) / 2., (b.lat0 + b.lat1) / 2.);
         for (lon0, lon1) in [(b.lon0, lon), (lon, b.lon1)] {
             for (lat0, lat1) in [(b.lat0, lat), (lat, b.lat1)] {
@@ -286,7 +286,7 @@ impl Album {
                 }
                 out
             };
-            let all: Vec<_> = (0..4).map(|_| s.spawn(work)).collect();
+            let all: Vec<_> = (0..par::threads().clamp(4, 8)).map(|_| s.spawn(work)).collect();
             all.into_iter().flat_map(|t| t.join().unwrap()).collect()
         });
         shots.sort_by_key(|s| s.0);

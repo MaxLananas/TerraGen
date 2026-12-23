@@ -173,10 +173,12 @@ struct Map {
 /// Voies d'OpenStreetMap, à défaut celles de la BD TOPO.
 fn maps(b: Bounds) -> Map {
     let project = |points: Vec<[f64; 2]>| points.iter().filter_map(|p| from_geo(p[0], p[1])).collect::<Vec<_>>();
-    let bbox = format!("({:.6},{:.6},{:.6},{:.6})", b.lat0, b.lon0, b.lat1, b.lon1);
-    let query = format!(
+    let query = |b: Bounds| {
+        let bbox = format!("({:.6},{:.6},{:.6},{:.6})", b.lat0, b.lon0, b.lat1, b.lon1);
+        format!(
         "[out:json][timeout:20];(way[\"highway\"]{bbox};way[\"area:highway\"]{bbox};way[\"barrier\"=\"retaining_wall\"]{bbox};way[\"amenity\"=\"parking\"]{bbox};node[\"natural\"=\"tree\"]{bbox};node[\"highway\"=\"crossing\"]{bbox};way[\"landuse\"~\"^(grass|forest|meadow|flowerbed|village_green)$\"]{bbox};way[\"natural\"~\"^(wood|scrub|grassland)$\"]{bbox};way[\"leisure\"=\"garden\"]{bbox};way[\"railway\"~\"^(rail|light_rail|narrow_gauge|funicular|tram)$\"]{bbox};);out tags geom;"
-    );
+        )
+    };
     let parse = |e: &Value| -> Option<Way> {
         let tag = |k: &str| e["tags"][k].as_str().unwrap_or("");
         if !matches!(tag("tunnel"), "" | "no") || !matches!(tag("bridge"), "" | "no") {
@@ -229,7 +231,7 @@ fn maps(b: Bounds) -> Map {
     let (supports, answer, plan) = std::thread::scope(|s| {
         let supports = s.spawn(|| ign::buildings("BDTOPO_V3:construction_lineaire", b).unwrap_or_default());
         let plan = s.spawn(|| street::paris(b));
-        let answer = ign::openstreetmap(&query);
+        let answer = ign::openstreetmap_tiles(b, &query);
         (supports.join().unwrap(), answer, plan.join().unwrap())
     });
     let mut warnings = Vec::new();
@@ -414,25 +416,50 @@ impl Field {
         let pass = |v: &[f64], across: bool| -> Vec<f64> {
             let mut out = vec![0.; v.len()];
             if across {
-                for (i, &value) in v.iter().enumerate().filter(|(_, v)| **v != 0.) {
-                    let (x, row) = (i % self.w, i - i % self.w);
-                    let (lo, hi) = (x.saturating_sub(r), (x + r).min(self.w - 1));
-                    let kernel = &kernel[lo + r - x..];
-                    out[row + lo..=row + hi].iter_mut().zip(kernel).for_each(|(o, k)| *o += k * value);
-                }
+                par::rows(&mut out, self.w, &|z, out| {
+                    let row = &v[z * self.w..][..self.w];
+                    for (x, &value) in row.iter().enumerate().filter(|(_, v)| **v != 0.) {
+                        let (lo, hi) = (x.saturating_sub(r), (x + r).min(self.w - 1));
+                        let kernel = &kernel[lo + r - x..];
+                        out[lo..=hi].iter_mut().zip(kernel).for_each(|(o, k)| *o += k * value);
+                    }
+                });
                 return out;
             }
-            for (z, row) in v.chunks(self.w).enumerate().filter(|(_, row)| row.iter().any(|v| *v != 0.)) {
-                for to in z.saturating_sub(r)..=(z + r).min(self.l - 1) {
+            let used: Vec<bool> = v.chunks(self.w).map(|row| row.iter().any(|v| *v != 0.)).collect();
+            par::rows(&mut out, self.w, &|to, out| {
+                for z in (to.saturating_sub(r)..=(to + r).min(self.l - 1)).filter(|&z| used[z]) {
                     let k = kernel[to + r - z];
-                    out[to * self.w..][..self.w].iter_mut().zip(row).for_each(|(o, v)| *o += k * v);
+                    out.iter_mut().zip(&v[z * self.w..][..self.w]).for_each(|(o, v)| *o += k * v);
                 }
-            }
+            });
             out
         };
         let product: Vec<f64> = value.iter().zip(weight).map(|(v, w)| if *w > 0. { v * w } else { 0. }).collect();
         let (sum, total) = (pass(&pass(&product, true), false), pass(&pass(weight, true), false));
         (sum.iter().zip(&total).map(|(s, t)| if *t > 1e-9 { s / t } else { f64::NAN }).collect(), total)
+    }
+
+    /// `blur`, limité au rectangle qui peut atteindre `cells` : mêmes valeurs pour elles, sans parcourir
+    /// toute la zone. `weight` donne le poids de chaque cellule ; renvoie la moyenne pour chacune de `cells`.
+    pub fn blur_near(&self, value: &[f64], cells: &[usize], weight: &dyn Fn(usize) -> f64, sigma: f64) -> Vec<f64> {
+        let r = (3. * sigma).ceil() as usize;
+        let range = |of: &dyn Fn(usize) -> usize, end: usize| {
+            let (lo, hi) = cells.iter().fold((usize::MAX, 0), |(lo, hi), &i| (lo.min(of(i)), hi.max(of(i))));
+            (lo.saturating_sub(r), (hi + r + 1).min(end))
+        };
+        let (x0, x1) = range(&|i| i % self.w, self.w);
+        let (z0, z1) = range(&|i| i / self.w, self.l);
+        let part = Field { w: x1 - x0, l: z1 - z0 };
+        let inside = |i: usize| (i / self.w - z0) * part.w + i % self.w - x0;
+        let mut values = vec![0.; part.w * part.l];
+        let mut weights = vec![0.; part.w * part.l];
+        for &i in cells {
+            values[inside(i)] = value[i];
+            weights[inside(i)] = weight(i);
+        }
+        let (mean, _) = part.blur(&values, &weights, sigma);
+        cells.iter().map(|&i| mean[inside(i)]).collect()
     }
 
     /// Cellules à l'ombre pour un soleil donné : direction horizontale et pente du rayon.

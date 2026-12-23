@@ -10,7 +10,7 @@ use crate::projection::from_geo;
 /// Parallélisation des boucles indépendantes (lissage des berges…).
 use crate::par;
 use crate::{Result, build};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 /// Marge autour de la zone pour connaître la vraie largeur d'une rivière coupée par la sélection.
 const PAD: i32 = 120;
@@ -275,10 +275,9 @@ pub fn find(site: &Site, field: &Field, hints: &[Hint], scale: f64, report: Repo
         if high - low < 0.7 {
             cells.iter().for_each(|&i| level[i] = middle.floor() as i32);
         } else {
-            let mut weight = vec![0.; n];
-            cells.iter().for_each(|&i| weight[i] = if inner(i) { 1. } else { 0.02 });
-            let (smooth, _) = field.blur(&height, &weight, widest(&cells).clamp(7., 30.));
-            cells.iter().for_each(|&i| level[i] = smooth[i].floor() as i32);
+            let weight = |i: usize| if inner(i) { 1. } else { 0.02 };
+            let smooth = field.blur_near(&height, &cells, &weight, widest(&cells).clamp(7., 30.));
+            cells.iter().zip(smooth).for_each(|(&i, v)| level[i] = v.floor() as i32);
         }
     }
     let mut calm: Vec<Vec<usize>> = vec![Vec::new(); still.iter().max().map_or(0, |m| m + 1)];
@@ -324,13 +323,17 @@ pub fn find(site: &Site, field: &Field, hints: &[Hint], scale: f64, report: Repo
         }
     }
     // Un bief plus court que large n'est que du bruit : il rejoint son voisin.
+    let mut reach = vec![false; n];
     for _ in 0..3 {
-        let mut levels: Vec<i32> = (0..n).filter(|&i| mask[i]).map(|i| level[i]).collect();
-        levels.sort();
-        levels.dedup();
+        // Les colonnes rangées par niveau, pour ne pas reparcourir toute la zone à chaque niveau.
+        let mut by_level: BTreeMap<i32, Vec<usize>> = BTreeMap::new();
+        (0..n).filter(|&i| mask[i]).for_each(|i| by_level.entry(level[i]).or_default().push(i));
+        let levels: Vec<i32> = by_level.keys().copied().collect();
         for l in levels {
-            let reach: Vec<bool> = (0..n).map(|i| mask[i] && level[i] == l).collect();
-            for cells in field.components(&reach) {
+            let mut at = by_level.remove(&l).unwrap_or_default();
+            at.sort_unstable();
+            at.iter().for_each(|&i| reach[i] = true);
+            for cells in components_of(field, &at, &mut reach) {
                 let r = widest(&cells);
                 if cells.len() as f64 > 6. * r * r || still[cells[0]] > 0 {
                     continue;
@@ -338,6 +341,10 @@ pub fn find(site: &Site, field: &Field, hints: &[Hint], scale: f64, report: Repo
                 let around = cells.iter().flat_map(|&i| neighbours(field, i)).filter(|&j| mask[j] && level[j] != l);
                 if let Some(other) = mode(around.map(|j| level[j])) {
                     cells.iter().for_each(|&i| level[i] = other);
+                    // Un niveau pas encore traité doit voir les nouvelles venues.
+                    if let Some(bucket) = by_level.get_mut(&other) {
+                        bucket.extend(cells);
+                    }
                 }
             }
         }
@@ -405,6 +412,30 @@ pub fn find(site: &Site, field: &Field, hints: &[Hint], scale: f64, report: Repo
         water.shore[i] = wet.map(|p| p.level).max().unwrap_or(i32::MIN);
     }
     Ok(water)
+}
+
+/// Comme `Field::components`, mais seulement parmi `cells` (triées), marquées dans `mask`, qui est vidé.
+fn components_of(field: &Field, cells: &[usize], mask: &mut [bool]) -> Vec<Vec<usize>> {
+    let mut all = Vec::new();
+    for &start in cells {
+        if !mask[start] {
+            continue;
+        }
+        mask[start] = false;
+        let mut group = vec![start];
+        let mut k = 0;
+        while k < group.len() {
+            for j in neighbours(field, group[k]) {
+                if mask[j] {
+                    mask[j] = false;
+                    group.push(j);
+                }
+            }
+            k += 1;
+        }
+        all.push(group);
+    }
+    all
 }
 
 /// Rend une nature de sol aux colonnes que `dry` signale, prise chez leurs voisines.

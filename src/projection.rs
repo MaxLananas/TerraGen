@@ -206,8 +206,8 @@ pub fn from_geo(lon: f64, lat: f64) -> Option<[f64; 2]> {
     Some([(sin * x + cos * y) * SCALE, (cos * x - sin * y) * SCALE])
 }
 
-/// X, Z en blocs -> longitude, latitude, par inversion numérique de `from_geo`.
-pub fn to_geo(x: f64, z: f64) -> Option<[f64; 2]> {
+/// Inversion numérique de `from_geo`, en repli.
+fn to_geo_newton(x: f64, z: f64) -> Option<[f64; 2]> {
     const H: f64 = 1e-5;
     let (mut lon, mut lat) = (2.5, 46.5);
     for _ in 0..20 {
@@ -224,4 +224,50 @@ pub fn to_geo(x: f64, z: f64) -> Option<[f64; 2]> {
         lat += (a * ez - c * ex) / det;
     }
     None
+}
+
+/// Inversion directe : la table conforme se lit à l'endroit, il ne reste qu'une inconnue.
+fn inverse(x: f64, z: f64) -> Option<[f64; 2]> {
+    let t = &*TABLES;
+    // La matrice de `from_geo` est symétrique et orthogonale : elle est son propre inverse.
+    let (sin, cos) = (-150f64).to_radians().sin_cos();
+    let (u, v) = (x / SCALE, z / SCALE);
+    let (x, y) = (sin * u + cos * v - t.arc, cos * u - sin * v + 0.75 * t.arc * t.root3);
+    let dist = |f: &Face| (f.center[0] - x).powi(2) + (f.center[1] - y).powi(2);
+    let face = t.faces.iter().min_by(|a, b| dist(a).total_cmp(&dist(b)))?;
+
+    let ex = (x - face.center[0]) * face.sign / t.arc + 0.5;
+    let ey = (y - face.center[1]) * face.sign / t.arc + t.root3 / 6.;
+    let ([x, y], ..) = t.interpolate(ex, ey);
+
+    // tan a + tan b + tan c = -3 el6 / dve, avec b = c + 2x et a = c + x + y√3.
+    let mut c = -(3. * x + t.root3 * y) / 3. + (-t.el6 / t.dve).atan();
+    for _ in 0..8 {
+        let (ta, tb, tc) = ((c + x + t.root3 * y).tan(), (c + 2. * x).tan(), c.tan());
+        let step = (ta + tb + tc + 3. * t.el6 / t.dve) / (3. + ta * ta + tb * tb + tc * tc);
+        c -= step;
+        if step.abs() < 1e-14 {
+            break;
+        }
+    }
+    let yp = ((c + x + t.root3 * y).tan() * t.dve + t.el6) * t.root3 / 2.;
+    let xp = (c + 2. * x).tan() * t.dve + yp / t.root3 + t.el6;
+
+    let p = [xp / t.z, yp / t.z, 1.];
+    let norm = p.iter().map(|c| c * c).sum::<f64>().sqrt();
+    // La rotation est orthogonale : on applique sa transposée.
+    let v: Vec3 = std::array::from_fn(|i| (0..3).map(|k| face.rotation[k][i] * p[k]).sum::<f64>() / norm);
+    Some([v[1].atan2(v[0]).to_degrees(), 90. - v[2].clamp(-1., 1.).acos().to_degrees()])
+}
+
+/// X, Z en blocs -> longitude, latitude.
+pub fn to_geo(x: f64, z: f64) -> Option<[f64; 2]> {
+    // Vérifié par la projection directe ; sinon on retombe sur la méthode itérative.
+    if let Some([lon, lat]) = inverse(x, z)
+        && let Some(p) = from_geo(lon, lat)
+        && (x - p[0]).abs().max((z - p[1]).abs()) < 1e-4
+    {
+        return Some([lon, lat]);
+    }
+    to_geo_newton(x, z)
 }

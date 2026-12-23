@@ -17,3 +17,17 @@ fn identique_a_terra() {
     assert_eq!(count, 3000);
     assert!(worst < 1e-3);
 }
+
+/// L'inversion directe retombe sur le point de départ, partout en métropole.
+#[test]
+fn aller_retour_exact() {
+    for i in 0..=200 {
+        for j in 0..=150 {
+            let (lon, lat) = (-5.0 + 14.5 * i as f64 / 200., 41.3 + 9.8 * j as f64 / 150.);
+            let p = from_geo(lon, lat).unwrap();
+            let g = to_geo(p[0], p[1]).unwrap();
+            let q = from_geo(g[0], g[1]).unwrap();
+            assert!((p[0] - q[0]).abs().max((p[1] - q[1]).abs()) < 1e-6, "{lon} {lat}");
+        }
+    }
+}

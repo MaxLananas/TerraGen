@@ -42,6 +42,24 @@ where
     })
 }
 
+/// En dessous, lancer des fils coûte plus que le calcul.
+const SMALL: usize = 1 << 14;
+
+/// Appelle `f(numéro, ligne)` sur chaque ligne de `data`, large de `width`, sur tous les cœurs.
+pub fn rows<T: Send>(data: &mut [T], width: usize, f: &(dyn Fn(usize, &mut [T]) + Sync)) {
+    let t = threads();
+    if t == 1 || data.len() < SMALL {
+        data.chunks_mut(width).enumerate().for_each(|(z, row)| f(z, row));
+        return;
+    }
+    let per = (data.len() / width).div_ceil(t);
+    thread::scope(|s| {
+        for (k, block) in data.chunks_mut(per * width).enumerate() {
+            s.spawn(move || block.chunks_mut(width).enumerate().for_each(|(z, row)| f(k * per + z, row)));
+        }
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
