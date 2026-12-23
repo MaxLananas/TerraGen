@@ -1,0 +1,37 @@
+# TEMPORAIRE : compare les générations réelles avant et après.
+name: e2e
+on:
+  push:
+    branches: ['arena/71023a5d-terragen']
+    paths: ['.github/workflows/e2e.yml']
+jobs:
+  e2e:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      CARGO_PROFILE_RELEASE_LTO: "off"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+      - name: Compile avant et après
+        run: |
+          git worktree add ../base 3097aa1
+          (cd ../base && cargo build --release && cp target/release/terragen /tmp/avant)
+          cargo build --release && cp target/release/terragen /tmp/apres
+          cargo test --release --test minecraft -- --ignored
+      - name: Montmartre
+        run: |
+          Z="48.8862,2.3385 48.8862,2.3405 48.8874,2.3405 48.8874,2.3385"
+          for v in avant apres avant apres; do
+            /usr/bin/time -f "%es %MkB" -o t.txt /tmp/$v gen /tmp/$v.schem $Z > log.txt 2>&1 || { echo "::error::$v $(tail -c 600 log.txt | tr '\n' ' ')"; exit 1; }
+            echo "::notice::$v Montmartre $(cat t.txt) $(tail -n 8 log.txt | grep -E 'bâtiments,|répond|indisponibles' | tr '\n' ' ')"
+          done
+          echo "::notice::$(python3 tools/cmp_schem.py /tmp/avant.schem /tmp/apres.schem)"
+      - name: Grande zone
+        run: |
+          Z="48.4440,2.7340 48.4440,2.7600 48.4600,2.7600 48.4600,2.7340"
+          /usr/bin/time -f "%es %MkB" -o t.txt /tmp/apres gen /tmp/grand.schem $Z > log.txt 2>&1 || { echo "::error::grande zone $(cat t.txt) $(tail -c 900 log.txt | tr '\n' ' ')"; exit 1; }
+          echo "::notice::grande zone $(cat t.txt) $(grep -E 'bâtiments,|répond|indisponibles|datapack' log.txt | tr '\n' ' ')"
+          # minutage des étapes
+          echo "::notice::etapes $(cut -d: -f1 log.txt | uniq -c | tr '\n' ';' | head -c 900)"
