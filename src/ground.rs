@@ -69,10 +69,9 @@ pub struct Paint {
     pub warnings: Vec<String>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, PartialOrd, Ord, Default)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, PartialOrd, Ord)]
 pub enum Role {
     /// Chaussée ou rue piétonne : a un axe, donc un profil en travers.
-    #[default]
     Road,
     /// Cours, places, parkings.
     Paved,
@@ -92,9 +91,8 @@ pub enum Role {
 }
 
 /// Revêtement, seulement ce qui change le choix des blocs.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, PartialOrd, Ord, Default)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, PartialOrd, Ord)]
 pub enum Cover {
-    #[default]
     Unknown,
     Asphalt,
     /// Pavés : très texturés.

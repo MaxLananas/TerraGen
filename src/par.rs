@@ -15,32 +15,31 @@ pub fn threads() -> usize {
 
 /// Calcule `f(i)` pour `0..n` en parallèle et rend les valeurs dans l'ordre.
 ///
-/// `T` doit être `Send` et `Default` (valeur-tampon du tampon pré-alloué).
-/// `f` doit être `Sync` et indépendant de `i`.
+/// `T` doit être `Send`. `f` doit être `Sync` et indépendant de `i`.
+/// Chaque fil calcule un bloc contigu de `0..n` ; les blocs sont ensuite
+/// concaténés dans l'ordre, sans verrou ni état partagé.
 pub fn map<T, F>(n: usize, f: &F) -> Vec<T>
 where
-    T: Send + Default,
+    T: Send,
     F: Fn(usize) -> T + Sync,
 {
-    if n == 0 || threads() == 1 {
-        return (0..n).map(|i| f(i)).collect();
-    }
     let t = threads();
-    let per = (n + t - 1) / t;
-    let mut out = vec![T::default(); n];
-    // `chunks_mut` donne à chaque fils une tranche distincte et contiguë :
-    // il écrit donc uniquement aux cases qui lui reviennent, sans verrou.
+    if n == 0 || t == 1 {
+        return (0..n).map(f).collect();
+    }
+    let per = n.div_ceil(t);
     thread::scope(|s| {
-        for (k, chunk) in out.chunks_mut(per).enumerate() {
-            let start = k * per;
-            s.spawn(move || {
-                for (i, slot) in chunk.iter_mut().enumerate() {
-                    *slot = f(start + i);
-                }
-            });
+        let jobs: Vec<_> = (0..t)
+            .map(|k| (k * per, ((k + 1) * per).min(n)))
+            .filter(|(start, end)| start < end)
+            .map(|(start, end)| s.spawn(move || (start..end).map(f).collect::<Vec<T>>()))
+            .collect();
+        let mut out = Vec::with_capacity(n);
+        for job in jobs {
+            out.extend(job.join().unwrap_or_else(|e| std::panic::resume_unwind(e)));
         }
-    });
-    out
+        out
+    })
 }
 
 #[cfg(test)]
