@@ -249,13 +249,17 @@ fn maps(b: Bounds) -> Map {
         })
     };
     let (supports, answer, shops, plan) = std::thread::scope(|s| {
-        let supports = s.spawn(|| ign::buildings("BDTOPO_V3:construction_lineaire", b).unwrap_or_default());
-        let plan = s.spawn(|| street::paris(b));
-        let shops = s.spawn(|| ign::openstreetmap_tiles(b, &trade));
+        let supports = par::spawn(s, || ign::buildings("BDTOPO_V3:construction_lineaire", b).map_err(|e| e.to_string()));
+        let plan = par::spawn(s, || street::paris(b));
+        let shops = par::spawn(s, || ign::openstreetmap_tiles(b, &trade));
         let answer = ign::openstreetmap_tiles(b, &query);
-        (supports.join().unwrap(), answer, shops.join().unwrap(), plan.join().unwrap())
+        (par::join(supports), answer, par::join(shops), par::join(plan))
     });
     let mut warnings = Vec::new();
+    let supports = supports.unwrap_or_else(|_| {
+        warnings.push("La BD TOPO ne donne pas les murs de soutènement : seuls ceux d'OpenStreetMap sont tracés.".to_string());
+        Vec::new()
+    });
     if shops.is_err() {
         warnings.push("OpenStreetMap ne donne pas les commerces : rez-de-chaussée sans vitrines.".to_string());
     }
@@ -332,7 +336,12 @@ fn maps(b: Bounds) -> Map {
             warnings,
         };
     }
-    let roads = ign::buildings("BDTOPO_V3:troncon_de_route", b).unwrap_or_default();
+    let roads = ign::buildings("BDTOPO_V3:troncon_de_route", b);
+    warnings.push(match &roads {
+        Ok(_) => "OpenStreetMap ne répond pas : routes prises dans la BD TOPO, sans leur revêtement.".to_string(),
+        Err(_) => "Ni OpenStreetMap ni la BD TOPO ne répondent : aucune voie n'est tracée.".to_string(),
+    });
+    let roads = roads.unwrap_or_default();
     let ways = roads.into_iter().filter_map(|r| {
         if r.props["position_par_rapport_au_sol"].as_str().is_some_and(|p| p != "0") {
             return None;
@@ -373,7 +382,10 @@ fn maps(b: Bounds) -> Map {
 
 /// Classe CoSIA la plus proche de la couleur de légende.
 fn land(rgb: [u8; 3]) -> Role {
-    const LEGEND: [([i32; 3], Role); 15] = [
+    const LEGEND: [([i32; 3], Role); 17] = [
+        // Rien de connu, puis neige : la photo donnera la couleur.
+        ([255, 255, 255], Role::Paved),
+        ([233, 239, 254], Role::Paved),
         ([206, 112, 121], Role::Built),
         ([166, 170, 183], Role::Paved),
         ([152, 119, 82], Role::Soil),
@@ -421,6 +433,48 @@ pub fn quantile(v: &mut [f64], q: f64) -> f64 {
 pub struct Field {
     pub w: usize,
     pub l: usize,
+}
+
+/// `v.round()` s'il tombe dans `0..end`. Écrit à la main : sur un processeur de base, `round` est un appel de
+/// fonction, et la recherche du soleil en ferait des centaines de millions.
+fn nearest_cell(v: f64, end: usize) -> Option<usize> {
+    if v <= -0.5 {
+        return None;
+    }
+    let whole = v as i32;
+    let k = whole as usize + (v - whole as f64 >= 0.5) as usize;
+    (k < end).then_some(k)
+}
+
+/// Rectangle de la grille qui contient des cellules et ce qui les entoure : un flou limité à lui donne exactement
+/// les mêmes valeurs, sans parcourir toute la zone.
+struct Window {
+    part: Field,
+    x0: usize,
+    z0: usize,
+    width: usize,
+}
+
+impl Window {
+    fn new(field: &Field, cells: &[usize], sigma: f64) -> Window {
+        let r = (3. * sigma).ceil() as usize;
+        let range = |of: &dyn Fn(usize) -> usize, end: usize| {
+            let (lo, hi) = cells.iter().fold((usize::MAX, 0), |(lo, hi), &i| (lo.min(of(i)), hi.max(of(i))));
+            (lo.min(hi).saturating_sub(r), (hi + r + 1).min(end))
+        };
+        let (x0, x1) = range(&|i| i % field.w, field.w);
+        let (z0, z1) = range(&|i| i / field.w, field.l);
+        Window { part: Field { w: x1 - x0, l: z1 - z0 }, x0, z0, width: field.w }
+    }
+
+    fn size(&self) -> usize {
+        self.part.w * self.part.l
+    }
+
+    /// Place dans le rectangle d'une cellule de la grille.
+    fn at(&self, i: usize) -> usize {
+        (i / self.width - self.z0) * self.part.w + i % self.width - self.x0
+    }
 }
 
 impl Field {
@@ -504,23 +558,15 @@ impl Field {
     /// `blur`, limité au rectangle qui peut atteindre `cells` : mêmes valeurs pour elles, sans parcourir
     /// toute la zone. `weight` donne le poids de chaque cellule ; renvoie la moyenne pour chacune de `cells`.
     pub fn blur_near(&self, value: &[f64], cells: &[usize], weight: &dyn Fn(usize) -> f64, sigma: f64) -> Vec<f64> {
-        let r = (3. * sigma).ceil() as usize;
-        let range = |of: &dyn Fn(usize) -> usize, end: usize| {
-            let (lo, hi) = cells.iter().fold((usize::MAX, 0), |(lo, hi), &i| (lo.min(of(i)), hi.max(of(i))));
-            (lo.saturating_sub(r), (hi + r + 1).min(end))
-        };
-        let (x0, x1) = range(&|i| i % self.w, self.w);
-        let (z0, z1) = range(&|i| i / self.w, self.l);
-        let part = Field { w: x1 - x0, l: z1 - z0 };
-        let inside = |i: usize| (i / self.w - z0) * part.w + i % self.w - x0;
-        let mut values = vec![0.; part.w * part.l];
-        let mut weights = vec![0.; part.w * part.l];
+        let window = Window::new(self, cells, sigma);
+        let mut values = vec![0.; window.size()];
+        let mut weights = vec![0.; window.size()];
         for &i in cells {
-            values[inside(i)] = value[i];
-            weights[inside(i)] = weight(i);
+            values[window.at(i)] = value[i];
+            weights[window.at(i)] = weight(i);
         }
-        let (mean, _) = part.blur(&values, &weights, sigma);
-        cells.iter().map(|&i| mean[inside(i)]).collect()
+        let (mean, _) = window.part.blur(&values, &weights, sigma);
+        cells.iter().map(|&i| mean[window.at(i)]).collect()
     }
 
     /// Plus haut obstacle possible autour de chaque colonne, à la portée d'un rayon.
@@ -553,13 +599,12 @@ impl Field {
             if horizon <= need {
                 return false;
             }
-            let (a, b) = ((x + dx * d as f64).round(), (z + dz * d as f64).round());
-            if a >= 0.
-                && b >= 0.
-                && (a as usize) < self.w
-                && (b as usize) < self.l
-                && top[b as usize * self.w + a as usize] > need
-            {
+            // Sorti de la grille, un rayon n'y revient pas.
+            let (Some(a), Some(b)) = (nearest_cell(x + dx * d as f64, self.w), nearest_cell(z + dz * d as f64, self.l))
+            else {
+                return false;
+            };
+            if top[b * self.w + a] > need {
                 return true;
             }
         }
@@ -628,6 +673,14 @@ pub fn nearest(way: &Way, p: [f64; 2]) -> (f64, Along) {
     (best, along)
 }
 
+/// Sol nu clair : sable, craie, gravier.
+const SAND: Kind = (Role::Soil, Cover::Loose);
+
+/// Sol pris dans le dégradé de l'herbe à la terre.
+fn grassy(k: Kind) -> bool {
+    matches!(k.0, Role::Lawn | Role::Shade | Role::Soil) && k != SAND
+}
+
 fn label((role, cover): Kind) -> &'static str {
     match (role, cover) {
         (Role::Road, Cover::Asphalt) => "rues bitumées",
@@ -640,6 +693,7 @@ fn label((role, cover): Kind) -> &'static str {
         (Role::Path, _) => "chemins",
         (Role::Lawn, _) => "herbe",
         (Role::Shade, _) => "sol sous les arbres",
+        (Role::Soil, Cover::Loose) => "sable et sol clair",
         (Role::Soil, _) => "terre",
         (Role::Water, _) => "fond de l'eau",
         (Role::Swimming, _) => "piscines",
@@ -653,13 +707,10 @@ pub fn paint(site: &Site, catalog: &Catalog, report: Report) -> Result<Paint> {
     let names = ["photo aérienne", "nature du sol", "routes"];
     let wait = Waiting::new(report, "Téléchargement du sol", &names);
     let (photo, cosia, map) = std::thread::scope(|s| {
-        let photo = s.spawn(|| wait.track(names[0], || ign::picture("ORTHOIMAGERY.ORTHOPHOTOS", site.bounds, 0.2)));
-        let cosia = s.spawn(|| {
-            let layer = |years: &str| ign::picture(&format!("IGNF_COSIA_{years}"), site.bounds, 0.5);
-            wait.track(names[1], || layer("2024-2026").or_else(|_| layer("2021-2023")))
-        });
-        let ways = s.spawn(|| wait.track(names[2], || maps(site.bounds)));
-        (photo.join().unwrap(), cosia.join().unwrap(), ways.join().unwrap())
+        let photo = par::spawn(s, || wait.track(names[0], || ign::picture("ORTHOIMAGERY.ORTHOPHOTOS", site.bounds, 0.2)));
+        let cosia = par::spawn(s, || wait.track(names[1], || ign::land_cover(site.bounds)));
+        let ways = par::spawn(s, || wait.track(names[2], || maps(site.bounds)));
+        (par::join(photo), par::join(cosia), par::join(ways))
     });
     let (photo, cosia) = (photo?, cosia?);
     let Map { mut ways, walls, trees: inventory, crossings, shops, lawns, strips, plan, mut warnings } = map;
@@ -687,6 +738,9 @@ pub fn paint(site: &Site, catalog: &Catalog, report: Report) -> Result<Paint> {
         votes.into_iter().max().unwrap().1
     });
 
+    let blank: Vec<bool> = legend.iter().map(|c| c.is_some_and(ign::Picture::is_blank)).collect();
+    let sea = water::sea(site, &blank, scale);
+    classes.iter_mut().zip(&sea).filter(|(_, wet)| **wet).for_each(|(c, _)| *c = Role::Water);
     let hints: Vec<Hint> = classes
         .iter()
         .map(|c| match c {
@@ -728,6 +782,16 @@ pub fn paint(site: &Site, catalog: &Catalog, report: Report) -> Result<Paint> {
         way.planned = seen.iter().filter(|s| **s).count() * 2 > seen.len();
     }
 
+    // Sable, craie ou gravier clair : le dégradé de l'herbe à la terre les verdirait, la photo dit leur couleur.
+    let soil: Vec<bool> = (0..n).map(|i| classes[i] == Role::Soil && !site.built[i]).collect();
+    let mut pale = vec![false; n];
+    for cells in field.components(&soil).iter().filter(|c| c.len() >= 40) {
+        let seen = cells.iter().filter_map(|&i| photo.sample(site.geo[i][0], site.geo[i][1]));
+        if quantile(&mut seen.map(|c| palette::from_srgb(c)[0]).collect::<Vec<_>>(), 0.5) > 68. {
+            cells.iter().for_each(|&i| pale[i] = true);
+        }
+    }
+
     // Nature de chaque colonne.
     let mut kind: Vec<Kind> = (0..n)
         .map(|i| {
@@ -735,6 +799,7 @@ pub fn paint(site: &Site, catalog: &Catalog, report: Report) -> Result<Paint> {
                 (true, _) => (Role::Built, Cover::Unknown),
                 // Mur, auvent ou décalage entre les deux sources : du sol dur.
                 (false, Role::Built) => (Role::Paved, Cover::Unknown),
+                (false, Role::Soil) if pale[i] => SAND,
                 (false, r) => (r, Cover::Unknown),
             }
         })
@@ -908,9 +973,19 @@ pub fn paint(site: &Site, catalog: &Catalog, report: Report) -> Result<Paint> {
     let lights: Vec<f64> = par::map(n, &|i| light(rgb[i]));
     let samples: Vec<bool> = par::map(n, &|i| clear[i] && hard(kind[i].0));
     report("Couleurs de la photo", "recherche du soleil pour effacer les ombres");
-    let mut shade = field.sun(site.ground, &top, &lights, &samples).unwrap_or_else(|| {
-        warnings
-            .push("Ombres de la photo non retrouvées : la teinte du sol peut être plus sombre par endroits.".into());
+    // Sans rien de haut, il n'y a pas d'ombre à chercher.
+    let tall = (0..n).filter(|&i| top[i] - site.ground[i] > 2.5).count() * 100 > n;
+    let sun = |samples: &[bool]| field.sun(site.ground, &top, &lights, samples);
+    // À la campagne, trop peu de sol dur pour lire les ombres : l'herbe les montre aussi.
+    let open = || par::map(n, &|i| clear[i] && !matches!(kind[i].0, Role::Water | Role::Swimming | Role::Built));
+    let search = || sun(&samples).or_else(|| sun(&open()));
+    let found = if tall { crate::trace::time("sol : soleil", search) } else { None };
+    let mut shade = found.unwrap_or_else(|| {
+        if tall {
+            warnings.push(
+                "Ombres de la photo non retrouvées : la teinte du sol peut être plus sombre par endroits.".into(),
+            );
+        }
         vec![false; n]
     });
     let middle = |shade: &[bool], want: bool, k: usize, r: Role| {
@@ -944,7 +1019,7 @@ pub fn paint(site: &Site, catalog: &Catalog, report: Report) -> Result<Paint> {
     // Prairie : un seul dégradé, du vert à la terre. La photo dit où l'herbe est usée ; ailleurs, elle ondule.
     let mut out = Paint { cells: vec![0; n], ..Default::default() };
     report("Choix des blocs", "herbe");
-    let meadow: Vec<usize> = (0..n).filter(|&i| matches!(kind[i].0, Role::Lawn | Role::Shade | Role::Soil)).collect();
+    let meadow: Vec<usize> = (0..n).filter(|&i| grassy(kind[i])).collect();
     let mask = |r: &dyn Fn(usize) -> bool| (0..n).map(|i| r(i) as u8 as f64).collect::<Vec<f64>>();
     let channel = |c: usize| color.iter().map(|v| v[c]).collect::<Vec<f64>>();
     let grass = mask(&|i| clear[i] && kind[i].0 == Role::Lawn);
@@ -962,7 +1037,7 @@ pub fn paint(site: &Site, catalog: &Catalog, report: Report) -> Result<Paint> {
         })
         .collect();
     // Étalé sur plusieurs blocs : la terre naît de l'herbe, sans bord.
-    let (worn, _) = field.blur(&worn, &mask(&|i| matches!(kind[i].0, Role::Lawn | Role::Shade | Role::Soil)), 2.5);
+    let (worn, _) = field.blur(&worn, &mask(&|i| grassy(kind[i])), 2.5);
     let first = out.blocks.len() as u16;
     out.blocks.extend(catalog.meadow.iter().map(|b| b.state.clone()));
     out.colors.extend(catalog.meadow.iter().map(|b| b.color));
@@ -979,7 +1054,7 @@ pub fn paint(site: &Site, catalog: &Catalog, report: Report) -> Result<Paint> {
     }
 
     let mut kinds: Vec<Kind> = kind.clone();
-    kinds.retain(|k| !matches!(k.0, Role::Lawn | Role::Shade | Role::Soil));
+    kinds.retain(|k| !grassy(*k));
     kinds.sort();
     kinds.dedup();
     let total = kinds.len();
@@ -987,6 +1062,7 @@ pub fn paint(site: &Site, catalog: &Catalog, report: Report) -> Result<Paint> {
     // Chaque revêtement ne lit que les données communes : on les traite en même temps, sauf si la zone est
     // si grande que la mémoire ne suivrait pas.
     let lanes = ((1 << 23) / n.max(1)).max(1);
+    let painting = std::time::Instant::now();
     let painted = par::each_on(lanes, total, &|step| {
         let k = kinds[step];
         let done = started.fetch_add(1, Ordering::Relaxed);
@@ -996,19 +1072,25 @@ pub fn paint(site: &Site, catalog: &Catalog, report: Report) -> Result<Paint> {
         let mut blocks: Vec<&Block> = catalog.blocks.iter().collect();
 
         // Les objets posés là le jour de la photo (voitures, passants, parasols) jurent avec leur entourage.
-        let mut weight: Vec<f64> = vec![0.; n];
-        cells.iter().filter(|&&i| clear[i]).for_each(|&i| weight[i] = 1.);
+        const WIDEST: f64 = 9.;
+        let window = Window::new(&field, &cells, WIDEST);
+        let mut weight: Vec<f64> = vec![0.; window.size()];
+        let mut lab: [Vec<f64>; 3] = std::array::from_fn(|_| vec![0.; window.size()]);
+        for &i in cells.iter().filter(|i| clear[**i]) {
+            weight[window.at(i)] = 1.;
+            (0..3).for_each(|c| lab[c][window.at(i)] = color[i][c]);
+        }
         for tolerance in [14., 9.] {
-            let [l, a, b] = [channel(0), channel(1), channel(2)];
-            let ([local, a, b], _) = field.blurs([&l, &a, &b], &weight, 6.);
+            let ([local, a, b], _) = window.part.blurs(lab.each_ref().map(Vec::as_slice), &weight, 6.);
             for &i in &cells {
-                let hue = (color[i][1] - a[i]).hypot(color[i][2] - b[i]);
-                if (color[i][0] - local[i]).abs() > tolerance || hue > 0.45 * tolerance {
-                    weight[i] = 0.;
+                let k = window.at(i);
+                let hue = (color[i][1] - a[k]).hypot(color[i][2] - b[k]);
+                if (color[i][0] - local[k]).abs() > tolerance || hue > 0.45 * tolerance {
+                    weight[k] = 0.;
                 }
             }
         }
-        let seen: Vec<usize> = cells.iter().copied().filter(|&i| weight[i] > 0.).collect();
+        let seen: Vec<usize> = cells.iter().copied().filter(|&i| weight[window.at(i)] > 0.).collect();
         let mut center: Lab = if seen.len() >= 30 {
             std::array::from_fn(|c| quantile(&mut seen.iter().map(|&i| color[i][c]).collect::<Vec<_>>(), 0.5))
         } else {
@@ -1047,19 +1129,19 @@ pub fn paint(site: &Site, catalog: &Catalog, report: Report) -> Result<Paint> {
             }
         }
         // Fond doux, plus le détail de la photo là où elle est lisible.
-        let smooth = |c: usize, sigma: f64| field.blur(&channel(c), &weight, sigma);
-        let (base, support) = smooth(0, 9.);
-        let (detail, _) = smooth(0, 0.8);
-        let trust = |i: usize| (support[i] / 90.).min(1.);
-        let floor = |i: usize| if trust(i) > 0. { center[0] + (base[i] - center[0]) * trust(i) } else { center[0] };
-        let mut gaps: Vec<f64> = seen.iter().map(|&i| (detail[i] - base[i]).abs()).collect();
+        let (base, support) = window.part.blur(&lab[0], &weight, WIDEST);
+        let (detail, _) = window.part.blur(&lab[0], &weight, 0.8);
+        let (base, detail) = (|i: usize| base[window.at(i)], |i: usize| detail[window.at(i)]);
+        let trust = |i: usize| (support[window.at(i)] / 90.).min(1.);
+        let floor = |i: usize| if trust(i) > 0. { center[0] + (base(i) - center[0]) * trust(i) } else { center[0] };
+        let mut gaps: Vec<f64> = seen.iter().map(|&i| (detail(i) - base(i)).abs()).collect();
         let rough = quantile(&mut gaps, 0.6).clamp(0.8, 3.);
 
         // Profil en travers observé, complété par l'usage : plus clair au centre, plus sombre au bord.
         const HABIT: [f64; 3] = [1.2, 0.2, -1.8];
         let band = |i: usize| ((along[i].t.abs() * 3.) as usize).min(2);
         let profile: [f64; 3] = std::array::from_fn(|b| {
-            let mut v: Vec<f64> = seen.iter().filter(|&&i| band(i) == b).map(|&i| detail[i] - base[i]).collect();
+            let mut v: Vec<f64> = seen.iter().filter(|&&i| band(i) == b).map(|&i| detail(i) - base(i)).collect();
             let sure = v.len() as f64 / (v.len() as f64 + 60.);
             quantile(&mut v, 0.5) * sure + HABIT[b] * (1. - 0.5 * sure)
         });
@@ -1076,9 +1158,9 @@ pub fn paint(site: &Site, catalog: &Catalog, report: Report) -> Result<Paint> {
                 }
                 _ => noise(x / 6., z / 6., 1) + noise(x / 2.5, z / 2.5, 2) - 1.,
             };
-            let visible = weight[i] > 0. && !detail[i].is_nan();
+            let visible = weight[window.at(i)] > 0. && !detail(i).is_nan();
             lightness[i] =
-                floor(i) + if visible { detail[i] - base[i] + 0.5 * rough * made } else { 1.8 * rough * made };
+                floor(i) + if visible { detail(i) - base(i) + 0.5 * rough * made } else { 1.8 * rough * made };
             if role == Role::Road {
                 lightness[i] += profile[band(i)] * if visible { 0.5 } else { 1. };
             }
@@ -1128,6 +1210,7 @@ pub fn paint(site: &Site, catalog: &Catalog, report: Report) -> Result<Paint> {
         let ramp: Vec<(String, Lab)> = ramp.iter().map(|b| (b.state.clone(), b.color)).collect();
         (ramp, chosen)
     });
+    crate::trace::record("sol : revêtements", painting.elapsed().as_secs_f64(), 0, true);
     for (ramp, chosen) in painted {
         let first = out.blocks.len() as u16;
         for (state, color) in ramp {
@@ -1235,6 +1318,43 @@ mod tests {
             let h = hash(7, 8, 11);
             assert!(n >= 0.0 && n <= 1.0, "bruit hors borne : {n}");
             assert!(h >= 0.0 && h <= 1.0, "hash hors borne : {h}");
+        }
+    }
+
+    #[test]
+    fn case_la_plus_proche_comme_round() {
+        let old = |v: f64, end: usize| {
+            let r = v.round();
+            (r >= 0. && (r as usize) < end).then_some(r as usize)
+        };
+        let edges = [-0.5, -0.499_999_999_999_999_94, 0.499_999_999_999_999_94, 0.5, 1.5, 98.5, 99.499_999, 99.5, 1e6];
+        let any = (0..200_000).map(|i| hash(i, 1, 2) * 140. - 20.).chain((-40..240).map(|i| i as f64 / 2.));
+        for v in edges.into_iter().chain(any) {
+            assert_eq!(nearest_cell(v, 100), old(v, 100), "{v}");
+        }
+    }
+
+    /// Le rectangle d'un revêtement donne les mêmes flous que la zone entière, au bit près.
+    #[test]
+    fn un_flou_limite_au_rectangle_est_identique() {
+        let field = Field { w: 150, l: 130 };
+        let value: Vec<f64> = (0..field.w * field.l).map(|i| 100. * hash(i as i64, 0, 1)).collect();
+        for (x, z, side) in [(0, 0, 20), (60, 50, 33), (110, 95, 35), (75, 0, 1)] {
+            let inside = |i: &usize| (x..x + side).contains(&(i % field.w)) && (z..z + side).contains(&(i / field.w));
+            let cells: Vec<usize> = (0..value.len()).filter(inside).filter(|&i| hash(i as i64, 1, 1) < 0.6).collect();
+            let cells = if cells.is_empty() { vec![z * field.w + x] } else { cells };
+            for sigma in [0.8, 6., 9.] {
+                let window = Window::new(&field, &cells, sigma);
+                let (mut whole, mut part, mut v) = (vec![0.; value.len()], vec![0.; window.size()], vec![0.; window.size()]);
+                for &i in &cells {
+                    (whole[i], part[window.at(i)], v[window.at(i)]) = (1., 1., value[i]);
+                }
+                let (a, b) = (field.blur(&value, &whole, sigma), window.part.blur(&v, &part, sigma));
+                for &i in &cells {
+                    assert_eq!(a.0[i].to_bits(), b.0[window.at(i)].to_bits());
+                    assert_eq!(a.1[i].to_bits(), b.1[window.at(i)].to_bits());
+                }
+            }
         }
     }
 

@@ -39,10 +39,10 @@ You need an internet connection, and the block textures of Minecraft Java. Terra
 5. In game, after `//schem load`:
 
 ```
-//paste -o -m !structure_void
+//paste -o -a
 ```
 
-`-o` pastes at the original coordinates. If your map has a height offset, set **Décalage Y** first.
+`-o` pastes at the original coordinates, `-a` skips air so that everything around your area stays untouched. If your map has a height offset, set **Décalage Y** first.
 
 > **Minecraft version:** the schematic uses the blocks of the game version found on your computer. Use the same version on your map.
 
@@ -71,11 +71,11 @@ Blocks are chosen for their **colour**, never for their name.
 
 ## Known limitations
 
-This is version 0.1, meant as a **solid base to build on**, not a finished map.
+This is version 0.2, meant as a **solid base to build on**, not a finished map.
 
-- Metropolitan France only, where LiDAR HD is available.
+- Metropolitan France only. Where LiDAR HD is missing, older and less precise surveys fill in.
 - Façades depend on street photos: good in Paris, mostly guessed in villages.
-- Some windows are missing or misplaced; balconies are not read.
+- Some windows are missing or misplaced; balconies are placed by rule, not read.
 - Churches and monuments get the right volume, but no doors or windows.
 - Walls at an angle are jagged, and interiors are empty.
 - Bridges, real staircases, railways and street furniture are not built.

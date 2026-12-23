@@ -3,7 +3,9 @@
 
 use crate::build::{self, Rings};
 use crate::ground::{Cover, Field, Role, Site, Way, nearest, neighbours};
-use crate::ign::{self, Bounds};
+use crate::ign::Bounds;
+use crate::net::{self, Kind};
+use crate::par;
 use crate::projection::from_geo;
 use serde_json::Value;
 
@@ -30,10 +32,11 @@ pub fn paris(b: Bounds) -> Option<crate::Result<Plan>> {
     let load = |name: &str| -> crate::Result<Vec<Rings>> {
         let (w, s, e, n) = (b.lon0, b.lat0, b.lon1, b.lat1);
         let shape = format!("{w:.6}%20{s:.6},{e:.6}%20{s:.6},{e:.6}%20{n:.6},{w:.6}%20{n:.6},{w:.6}%20{s:.6}");
-        let data = ign::fetch(&format!(
+        let url = format!(
             "https://opendata.paris.fr/api/explore/v2.1/catalog/datasets/plan-de-voirie-{name}/exports/geojson\
              ?where=intersects(geo_shape,geom%27POLYGON(({shape}))%27)"
-        ))?;
+        );
+        let data = net::fetch(&url, Kind::Json)?;
         let v: Value = serde_json::from_slice(&data)?;
         let ring = |r: &Value| -> Vec<[f64; 2]> {
             let points = r.as_array().into_iter().flatten();
@@ -52,10 +55,10 @@ pub fn paris(b: Bounds) -> Option<crate::Result<Plan>> {
         Ok(out)
     };
     Some(std::thread::scope(|s| {
-        let walk = s.spawn(|| load("trottoirs-emprises"));
-        let stairs = s.spawn(|| load("voies-en-escalier"));
+        let walk = par::spawn(s, || load("trottoirs-emprises"));
+        let stairs = par::spawn(s, || load("voies-en-escalier"));
         let road = load("chaussees")?;
-        Ok(Plan { road, walk: walk.join().unwrap()?, stairs: stairs.join().unwrap()? })
+        Ok(Plan { road, walk: par::join(walk)?, stairs: par::join(stairs)? })
     }))
 }
 

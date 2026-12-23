@@ -42,6 +42,7 @@ fn main() -> Result<()> {
                 g.min,
                 g.size
             );
+            g.photos.iter().for_each(|p| println!("{p}"));
             g.warnings.iter().for_each(|w| println!("{w}"));
         }
         _ => eprintln!(

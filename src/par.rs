@@ -6,8 +6,27 @@
 //! change. `f` doit être indépendant de l'indice (`i` ne lit que ses propres
 //! entrées et écrit à sa propre case).
 
+use crate::job;
+use std::panic::resume_unwind;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::thread;
+use std::thread::{self, Scope, ScopedJoinHandle};
+
+/// Éléments calculés entre deux vérifications d'annulation.
+const PATCH: usize = 1 << 10;
+
+/// Lance un fil de la tâche en cours : il s'arrête avec elle.
+pub fn spawn<'scope, T: Send + 'scope>(
+    s: &'scope Scope<'scope, '_>,
+    work: impl FnOnce() -> T + Send + 'scope,
+) -> ScopedJoinHandle<'scope, T> {
+    let token = job::current();
+    s.spawn(move || job::within(token, work))
+}
+
+/// Résultat d'un fil ; son erreur, ou l'annulation, continue ici telle quelle.
+pub fn join<T>(job: ScopedJoinHandle<T>) -> T {
+    job.join().unwrap_or_else(|e| resume_unwind(e))
+}
 
 /// Nombre de fils de calcul utiles, borné par le matériel disponible.
 pub fn threads() -> usize {
@@ -25,19 +44,25 @@ where
     F: Fn(usize) -> T + Sync,
 {
     let t = threads();
+    let one = |i: usize| {
+        if i.is_multiple_of(PATCH) {
+            job::check();
+        }
+        f(i)
+    };
     if n == 0 || t == 1 {
-        return (0..n).map(f).collect();
+        return (0..n).map(one).collect();
     }
     let per = n.div_ceil(t);
     thread::scope(|s| {
         let jobs: Vec<_> = (0..t)
             .map(|k| (k * per, ((k + 1) * per).min(n)))
             .filter(|(start, end)| start < end)
-            .map(|(start, end)| s.spawn(move || (start..end).map(f).collect::<Vec<T>>()))
+            .map(|(start, end)| spawn(s, move || (start..end).map(one).collect::<Vec<T>>()))
             .collect();
         let mut out = Vec::with_capacity(n);
         for job in jobs {
-            out.extend(job.join().unwrap_or_else(|e| std::panic::resume_unwind(e)));
+            out.extend(join(job));
         }
         out
     })
@@ -60,11 +85,12 @@ pub fn each_on<T: Send>(limit: usize, n: usize, f: &(dyn Fn(usize) -> T + Sync))
                 if i >= n {
                     return out;
                 }
+                job::check();
                 out.push((i, f(i)));
             }
         };
-        let jobs: Vec<_> = (0..threads().min(n).min(limit.max(1))).map(|_| s.spawn(work)).collect();
-        jobs.into_iter().flat_map(|j| j.join().unwrap_or_else(|e| std::panic::resume_unwind(e))).collect()
+        let jobs: Vec<_> = (0..threads().min(n).min(limit.max(1))).map(|_| spawn(s, work)).collect();
+        jobs.into_iter().flat_map(join).collect()
     });
     done.sort_by_key(|d| d.0);
     done.into_iter().map(|d| d.1).collect()
@@ -76,15 +102,25 @@ const SMALL: usize = 1 << 14;
 /// Appelle `f(numéro, ligne)` sur chaque ligne de `data`, large de `width`, sur tous les cœurs.
 pub fn rows<T: Send>(data: &mut [T], width: usize, f: &(dyn Fn(usize, &mut [T]) + Sync)) {
     let t = threads();
+    let one = |z: usize, row: &mut [T]| {
+        job::check();
+        f(z, row);
+    };
     if t == 1 || data.len() < SMALL {
-        data.chunks_mut(width).enumerate().for_each(|(z, row)| f(z, row));
+        data.chunks_mut(width).enumerate().for_each(|(z, row)| one(z, row));
         return;
     }
     let per = (data.len() / width).div_ceil(t);
     thread::scope(|s| {
-        for (k, block) in data.chunks_mut(per * width).enumerate() {
-            s.spawn(move || block.chunks_mut(width).enumerate().for_each(|(z, row)| f(k * per + z, row)));
-        }
+        let one = &one;
+        let jobs: Vec<_> = data
+            .chunks_mut(per * width)
+            .enumerate()
+            .map(|(k, block)| {
+                spawn(s, move || block.chunks_mut(width).enumerate().for_each(|(z, row)| one(k * per + z, row)))
+            })
+            .collect();
+        jobs.into_iter().for_each(join);
     });
 }
 

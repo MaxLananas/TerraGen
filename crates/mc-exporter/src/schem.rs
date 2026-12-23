@@ -157,7 +157,8 @@ fn state_from_compound(v: &Value, reg: &Registry) -> u32 {
 }
 
 fn read_varints(data: &[u8], count: usize) -> Vec<u32> {
-    let mut out = Vec::with_capacity(count);
+    // Dimensions annoncées par le fichier : jamais plus de valeurs que d'octets.
+    let mut out = Vec::with_capacity(count.min(data.len()));
     let mut i = 0;
     while i < data.len() && out.len() < count {
         let mut value: u32 = 0;
@@ -288,7 +289,7 @@ fn sponge(s: &Value, reg: &Registry, ex: &mut Extra) -> Result<(String, Vec<(i32
         }
     }
     let data = data.ok_or_else(|| anyhow!("missing block data"))?;
-    let n = (w * h * l) as usize;
+    let n = w as usize * h as usize * l as usize;
     let vals = read_varints(&data, n);
     let mut out = Vec::new();
     for (i, v) in vals.iter().enumerate() {
@@ -296,11 +297,8 @@ fn sponge(s: &Value, reg: &Registry, ex: &mut Extra) -> Result<(String, Vec<(i32
         if gid == 0 {
             continue;
         }
-        let i = i as i32;
-        let x = i % w;
-        let z = (i / w) % l;
-        let y = i / (w * l);
-        out.push((x, y, z, gid));
+        let (x, z, y) = (i % w as usize, i / w as usize % l as usize, i / (w as usize * l as usize));
+        out.push((x as i32, y as i32, z as i32, gid));
     }
     // biomes: v3 { Palette, Data } per block, v2 BiomePalette / BiomeData per column
     let (bpal, bdata, per_block) = match get(s, "Biomes") {
@@ -309,7 +307,7 @@ fn sponge(s: &Value, reg: &Registry, ex: &mut Extra) -> Result<(String, Vec<(i32
     };
     if let (Some(Value::Compound(bp)), Some(bd)) = (bpal, bdata) {
         let names: HashMap<u32, u16> = bp.iter().filter_map(|(k, v)| int(Some(v)).map(|i| (i as u32, reg.biome_id(k)))).collect();
-        let count = if per_block { (w * h * l) as usize } else { (w * l) as usize };
+        let count = if per_block { n } else { w as usize * l as usize };
         for (i, v) in read_varints(&bd, count).iter().enumerate() {
             let Some(&b) = names.get(v) else { continue };
             let i = i as i32;
