@@ -456,3 +456,58 @@ mod tests {
         assert_eq!(all.iter().map(|p| p.w * p.h).sum::<usize>(), (2 * TILE + 5) * (TILE + 1));
     }
 }
+
+#[cfg(test)]
+mod sonde {
+    use super::*;
+    use std::io::Write as _;
+
+    #[test]
+    fn mer() {
+        let mut out = String::new();
+        for (name, lat, lon) in [
+            ("Nice", 43.69422, 7.26881),
+            ("Bonifacio", 41.38656, 9.15672),
+            ("large Nice", 43.688, 7.268),
+            ("Port-Vendres", 42.5190, 3.1065),
+            ("Pilat", 44.588, -1.2145),
+            ("Etretat", 49.7085, 0.1995),
+            ("Tours", 47.39836, 0.68711),
+            ("Avignon", 43.95197, 4.80730),
+        ] {
+            let b = Bounds { lon0: lon - 0.0004, lat0: lat - 0.0003, lon1: lon + 0.0004, lat1: lat + 0.0003 };
+            out += &format!("== {name}\n");
+            for years in ["2024-2026", "2021-2023"] {
+                match picture(&format!("IGNF_COSIA_{years}"), b, 0.5) {
+                    Ok(p) => {
+                        let mut c = std::collections::HashMap::new();
+                        p.image.pixels().for_each(|p| *c.entry(p.0).or_insert(0) += 1);
+                        let mut c: Vec<_> = c.into_iter().collect();
+                        c.sort_by_key(|c| -c.1);
+                        let all: i32 = c.iter().map(|c| c.1).sum();
+                        out += &format!("cosia {years} {:?}\n", c.iter().take(4).map(|c| (c.0, 100 * c.1 / all)).collect::<Vec<_>>());
+                    }
+                    Err(e) => out += &format!("cosia {years} {}\n", e.to_string().chars().take(100).collect::<String>()),
+                }
+            }
+            for (kind, r) in [("hd", lidar("MNT", b)), ("mns", lidar("MNS", b)), ("ancien", older("MNT", b))] {
+                if let Ok(r) = r {
+                    let mut v = r.data.clone();
+                    v.sort_by(f32::total_cmp);
+                    let at = |q: usize| v[(v.len() - 1) * q / 10];
+                    out += &format!("{kind} {:.2} {:.2} {:.2} {:.2} {:.2}\n", at(0), at(1), at(5), at(9), at(10));
+                }
+            }
+            for layer in ["surface_hydrographique", "plan_d_eau", "limite_terre_mer", "zone_d_estran"] {
+                match buildings(&format!("BDTOPO_V3:{layer}"), b) {
+                    Ok(f) => {
+                        let say = |f: &Footprint| format!("{}/{}/{}", f.props["nature"], f.props["type_de_limite"], f.rings.iter().map(Vec::len).sum::<usize>());
+                        out += &format!("{layer} {:?}\n", f.iter().map(say).collect::<Vec<_>>());
+                    }
+                    Err(e) => out += &format!("{layer} {}\n", e.to_string().chars().take(60).collect::<String>()),
+                }
+            }
+        }
+        let _ = std::io::stdout().write_all(format!("\n::notice::{}\n", out.replace('%', "%25").replace('\n', "%0A")).as_bytes());
+    }
+}
