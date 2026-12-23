@@ -15,7 +15,9 @@ fn main() -> Result<()> {
     let reg = minecraft::load_registry(&minecraft::find_jar().ok_or("jar introuvable")?)?;
     let s = schem::load(std::path::Path::new(&args[0]), &reg)?;
     let size = s.size;
-    let sel = Selection { x0: 0, y0: 0, z0: 0, x1: size[0] - 1, y1: size[1] - 1, z1: size[2] - 1 };
+    // `VUE_HAUT=9` coupe tout ce qui dépasse, pour voir sous les arbres.
+    let top = std::env::var("VUE_HAUT").ok().and_then(|v| v.parse().ok()).unwrap_or(size[1] - 1);
+    let sel = Selection { x0: 0, y0: 0, z0: 0, x1: size[0] - 1, y1: top, z1: size[2] - 1 };
     let opts = ExportOptions {
         clouds: false,
         render_entities: false,

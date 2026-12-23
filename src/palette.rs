@@ -1,6 +1,7 @@
 //! Palettes automatiques : à partir d'une teinte, les blocs du jeu les plus proches, du clair au sombre.
 
 use crate::Result;
+use crate::flora::{self, Plant};
 use crate::trees::Library;
 use mc_exporter::assets::Texture;
 use mc_exporter::registry::{Dir, Registry};
@@ -168,6 +169,9 @@ pub struct Catalog {
     pub walls: Vec<Block>,
     /// Trappes, sans leurs propriétés.
     pub trapdoors: Vec<Block>,
+    /// Plantes, et feuillages pleins pour les buissons.
+    pub plants: Vec<Plant>,
+    pub leaves: Vec<Plant>,
     /// `None` : pas d'arbres.
     pub trees: Option<Library>,
 }
@@ -246,16 +250,22 @@ fn sides(reg: &Registry, names: &[String], known: &[Block]) -> Vec<Block> {
     names.iter().filter_map(read).collect()
 }
 
-/// Tous les cubes pleins utilisables, vus du dessus, avec chaque orientation distincte.
-pub fn catalog(reg: &Registry) -> Result<Catalog> {
-    let mut blocks: Vec<(u32, Block)> = Vec::new();
-    let biome = reg.biome_colors(reg.biome_id("minecraft:plains"));
+/// Tous les blocs du jeu, par ordre alphabétique.
+pub fn names(reg: &Registry) -> Result<Vec<String>> {
     let jar = zip::ZipArchive::new(BufReader::new(File::open(&reg.assets.jar_path)?))?;
     let mut names: Vec<String> = jar
         .file_names()
         .filter_map(|f| Some(f.ok()?.strip_prefix("assets/minecraft/blockstates/")?.strip_suffix(".json")?.to_string()))
         .collect();
     names.sort();
+    Ok(names)
+}
+
+/// Tous les cubes pleins utilisables, vus du dessus, avec chaque orientation distincte.
+pub fn catalog(reg: &Registry) -> Result<Catalog> {
+    let mut blocks: Vec<(u32, Block)> = Vec::new();
+    let biome = reg.biome_colors(reg.biome_id("minecraft:plains"));
+    let names = names(reg)?;
     for id in &names {
         if id == "ice" || EXCLUDED.iter().any(|e| id.contains(*e)) {
             continue;
@@ -304,6 +314,8 @@ pub fn catalog(reg: &Registry) -> Result<Catalog> {
         slabs: partial(reg, &names, "_slab", &SLAB),
         walls: partial(reg, &names, "_wall", &WALL),
         trapdoors: partial(reg, &names, "_trapdoor", &TRAPDOOR),
+        plants: flora::plants(reg, &names),
+        leaves: flora::leaves(reg, &names),
         trees: Some(Library::load(exists)?),
     })
 }

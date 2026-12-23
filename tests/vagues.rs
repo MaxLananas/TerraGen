@@ -115,7 +115,7 @@ fn inspect(s: &Scene, reg: &Registry) -> Vec<String> {
     };
     let cliffs = (0..n).filter(|&i| (i + 1) % s.width != 0 && step(i, i + 1) > 60).count();
     note("saut de plus de 60 blocs", cliffs);
-    for (name, d) in [("maisons", &s.houses), ("arbres", &s.trees)] {
+    for (name, d) in [("maisons", &s.houses), ("arbres", &s.trees), ("plantes", &s.plants)] {
         note(&format!("{name} hors grille"), d.blocks.iter().filter(|b| b.1 >= n).count());
         // Une corniche ou un balcon dépasse d'un bloc ; au-delà, c'est une erreur.
         let near = |i: usize| {

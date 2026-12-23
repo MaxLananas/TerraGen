@@ -2,19 +2,21 @@ pub mod app;
 pub mod bays;
 pub mod build;
 pub mod estimate;
+pub mod flora;
 pub mod ground;
 pub mod gzip;
 pub mod house;
 pub mod ign;
 pub mod job;
-/// Parallélisation des boucles indépendantes (sans dépendance externe).
-pub mod par;
 pub mod map;
 pub mod minecraft;
 pub mod net;
 pub mod palette;
+/// Parallélisation des boucles indépendantes (sans dépendance externe).
+pub mod par;
 pub mod paths;
 pub mod photo;
+pub mod plants;
 pub mod progress;
 pub mod projection;
 pub mod relief;

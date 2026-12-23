@@ -1,7 +1,7 @@
 //! Export au format Sponge v2 (`.schem`), lu par WorldEdit et FAWE.
 
-use crate::{Result, par};
 use crate::build::{Column, Scene};
+use crate::{Result, par};
 use std::collections::HashMap;
 use std::io::Write;
 
@@ -178,8 +178,8 @@ struct World<'a> {
     rails: u16,
     /// Côtés raccordés de chaque rambarde.
     joints: Vec<u8>,
-    /// États des bâtiments, puis des arbres.
-    decors: [Vec<u16>; 2],
+    /// États des plantes, des bâtiments, puis des arbres.
+    decors: [Vec<u16>; 3],
 }
 
 impl World<'_> {
@@ -198,7 +198,7 @@ impl World<'_> {
             })
         };
         let surfaces = scene.surfaces.iter().map(|s| add(&s.0)).collect();
-        let decors = [&scene.houses, &scene.trees].map(|d| d.states.iter().map(&mut add).collect());
+        let decors = [&scene.plants, &scene.houses, &scene.trees].map(|d| d.states.iter().map(&mut add).collect());
 
         // Une rambarde se raccorde à celles d'à côté, et à un sol plus haut d'un bloc.
         let joints = (0..scene.columns.len())
@@ -242,8 +242,8 @@ impl World<'_> {
             },
         };
         let mut layer: Vec<u16> = scene.columns.iter().enumerate().map(block).collect();
-        // Bâtiments, puis arbres par-dessus.
-        for (decor, states) in [&scene.houses, &scene.trees].into_iter().zip(&self.decors) {
+        // Plantes, bâtiments, puis arbres par-dessus.
+        for (decor, states) in [&scene.plants, &scene.houses, &scene.trees].into_iter().zip(&self.decors) {
             // Rien ne se perd sous la première couche.
             let from = if y == self.y0 { 0 } else { decor.blocks.partition_point(|b| b.0 < y) };
             let to = decor.blocks.partition_point(|b| b.0 <= y);
@@ -357,6 +357,7 @@ mod tests {
             masonry: vec![0],
             houses: Decor::default(),
             trees,
+            plants: Decor::default(),
             warnings: vec![],
             photos: None,
         };
@@ -400,7 +401,10 @@ mod tests {
         let at = |i: usize, y: i32| palette[&(blocks[(y - y0) as usize * 4 + i] as i32)];
         assert!((y0..=y1).all(|y| at(1, y) == "minecraft:air"), "hors sélection : que de l'air");
         assert_eq!([69, 70, 71].map(|y| at(0, y)), ["minecraft:dirt", "minecraft:moss_block", "minecraft:air"]);
-        assert_eq!([66, 69, 70].map(|y| at(2, y)), ["minecraft:moss_block", "minecraft:water[level=0]", "minecraft:air"]);
+        assert_eq!(
+            [66, 69, 70].map(|y| at(2, y)),
+            ["minecraft:moss_block", "minecraft:water[level=0]", "minecraft:air"]
+        );
         assert_eq!(at(3, 130), "minecraft:oak_leaves");
     }
 }

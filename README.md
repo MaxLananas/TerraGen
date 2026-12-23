@@ -58,6 +58,8 @@ You need an internet connection, and the block textures of Minecraft Java. Terra
 | **Shops** | shopfronts where OpenStreetMap or the street photos show one |
 | **Water** | real depth, banks and level |
 | **Trees** | found one by one in the LiDAR, then replaced by a model of the same type and size |
+| **Wild plants** | grass, ferns and bushes laid out in patches, denser under forests and in scrub |
+| **Fields** | crop type and row direction from the farm parcel registry (RPG): cereals, maize, vines, lavender, sunflowers… |
 | **Façades** | colours, windows and shutters read from street photos, then set on a clean grid of floors and bays; running balconies on Haussmann buildings |
 | **Roofs** | LiDAR points split into clean slopes, squared to the façades; tile, slate or zinc from IGN records and the aerial photo; mansards get dormers; courtyards are left open |
 

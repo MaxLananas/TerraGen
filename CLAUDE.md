@@ -19,6 +19,10 @@ Contrôle visuel, à faire après tout changement de rendu :
 ```bash
 # Vue 3D : lacet 0 = face sud ; [x y z] = point visé ; [recul] = coupe ce qui est devant
 ./target/release/examples/vue <in.schem> <out.png> <lacet> <tangage> [zoom] [x y z] [recul]
+# Sous les arbres : VUE_HAUT coupe tout ce qui dépasse cette couche
+VUE_HAUT=9 ./target/release/examples/vue <in.schem> <out.png> 200 30 6
+# Mesures de toutes les plantes
+./target/release/examples/flore
 # Garde chaque façade redressée avec ce qui y a été lu
 TERRAGEN_FACADES=<dossier existant> ./target/release/terragen gen ...
 ```
@@ -38,6 +42,8 @@ Zones de référence :
 | `src/bays.rs` | fenêtres lues → grille d’étages et de travées |
 | `src/photo.rs` | photos Panoramax : recalage sur la ligne de toits du LiDAR, redressement, lecture |
 | `src/trees.rs` | arbres du LiDAR → modèles de `assets/arbres.json.gz` |
+| `src/flora.rs` | mesure chaque plante du jeu : couleur, hauteur, densité, teinte des pétales |
+| `src/plants.rs` | herbes sauvages, buissons, champs (parcelles du RPG) |
 | `src/palette.rs` | couleur des blocs (OKLab), dégradés (`shades`) |
 | `src/ign.rs` | couches de l'IGN et d'OpenStreetMap |
 | `src/net.rs` | téléchargements, limites de chaque serveur, cache disque (`~/.cache/terragen`, `%LOCALAPPDATA%\terragen`) |
@@ -53,6 +59,8 @@ Zones de référence :
 - Un bloc se choisit pour sa **couleur**, jamais pour son nom ni ce qu'il représente.
 - Pas de mélange aléatoire sur un mur : dégradé vertical sombre → clair → sombre, tous les blocs de la même teinte. « Sombre » = le plus sombre de sa teinte.
 - Herbe : uniquement le dégradé de blocs déjà défini, peu de terre, pas de bûches.
+- Plantes : choisies pour leur couleur et leur hauteur, même si l'empilement est impossible en survie. Un genre par endroit, jamais tous mélangés.
+- Buisson : un bloc de feuilles posé au sol, entouré de plantes de sa teinte.
 - Chemins : une seule ligne de dalles à chaque marche. Bordures et passages piétons : escaliers enfoncés dans le sol.
 - Terrasses : vrai mur et garde-corps. Eau : vraie profondeur.
 - Bâtiments : pas d'intérieur, blocs sombres derrière les fenêtres.
@@ -77,7 +85,7 @@ Zones de référence :
 - Commentaires, interface et messages en français ; README en anglais.
 - Commentaires courts, qui disent pourquoi.
 - Ne pas versionner `out/`, `cache/`, `arbres/`, ni aucune texture de Minecraft.
-- Commits sans ligne de co-auteur ni mention d'outil. Et pour chaque commit toujours ajouter dans les commit MaxLananas.
+- Commits sans ligne de co-auteur ni mention d'outil.
 
 ## Publier une version
 

@@ -9,6 +9,7 @@ use crate::palette::{self, Catalog};
 /// Parallélisation des boucles indépendantes (projection, échantillonnage LiDAR).
 use crate::par;
 use crate::photo::{self, Album, Early, Stats};
+use crate::plants::Land;
 use crate::progress::{self, PHOTOS, Report, Waiting};
 use crate::projection::{from_geo, to_geo};
 use crate::trees::{self, Decor};
@@ -76,6 +77,8 @@ pub struct Scene {
     pub masonry: Vec<u16>,
     pub houses: Decor,
     pub trees: Decor,
+    /// Herbes, buissons et cultures.
+    pub plants: Decor,
     pub warnings: Vec<String>,
     /// Ce que sont devenues les photos de rue.
     pub photos: Option<Stats>,
@@ -539,8 +542,8 @@ pub fn build(zone: &[[f64; 2]], y_offset: i32, catalog: Option<&Catalog>, report
             photo: &color,
             catalog,
         };
-        let built =
-            town.raise(&plots, &|k| report("Bâtiments", &format!("murs, fenêtres et toit, {} sur {}", k + 1, plots.len())));
+        let built = town
+            .raise(&plots, &|k| report("Bâtiments", &format!("murs, fenêtres et toit, {} sur {}", k + 1, plots.len())));
         if let Some(album) = &album {
             let stats = album.stats();
             if album.lost() > 0 {
@@ -568,6 +571,31 @@ pub fn build(zone: &[[f64; 2]], y_offset: i32, catalog: Option<&Catalog>, report
         Some(library) => trees::stamp(library, &paint.trees, &columns, grid.w as usize, &roof, &|i| paint.soft[i]),
         None => Decor::default(),
     };
+    let plants = match catalog {
+        Some(catalog) => {
+            report("Végétation", "herbes, buissons et cultures");
+            let busy = trees.blocks.iter().map(|b| (b.0, b.1)).collect();
+            let floor = |i: usize| {
+                let free = |c: &&Column| c.water.is_none() && !c.rail && c.slab.is_none();
+                columns[i].as_ref().filter(free).filter(|_| own[i] == NONE).map(|c| c.ground)
+            };
+            let land = Land {
+                x0,
+                z0,
+                width: grid.w as usize,
+                growth: &paint.growth,
+                parcels: &paint.parcels,
+                floor: &floor,
+                rise: &|i| surface[i].map_or(0., |s| s - ground[i]),
+                worn: &|i| paint.worn[i],
+                plants: &catalog.plants,
+                leaves: &catalog.leaves,
+                scale: paint.scale,
+            };
+            land.grow(&busy)
+        }
+        None => Decor::default(),
+    };
 
     let buildings = plans.into_iter().zip(&colors).map(|((b, ..), &color)| Building { color, ..b }).collect();
     Ok(Scene {
@@ -580,6 +608,7 @@ pub fn build(zone: &[[f64; 2]], y_offset: i32, catalog: Option<&Catalog>, report
         ignored,
         houses,
         trees,
+        plants,
         masonry: paint.masonry,
         surfaces: paint.blocks.into_iter().zip(paint.colors).collect(),
         warnings: paint.warnings,
@@ -622,7 +651,7 @@ impl Scene {
         // Marge d'air au-dessus du sol, pour effacer un ancien terrain plus haut.
         let high = cols().map(|c| c.wall.map_or(c.ground, |w| w.top).max(c.water.unwrap_or(c.ground) + 12)).max();
         let last = |d: &Decor| d.blocks.last().map_or(i32::MIN, |b| b.0);
-        let top = last(&self.trees).max(last(&self.houses));
+        let top = last(&self.trees).max(last(&self.houses)).max(last(&self.plants));
         (low, high.unwrap_or(low).max(top))
     }
 }

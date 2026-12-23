@@ -9,6 +9,7 @@ use crate::ign::{self, Bounds};
 use crate::palette::{self, Block, Catalog, Lab};
 /// Parallélisation des boucles indépendantes (projection, teintes, ombres…).
 use crate::par;
+use crate::plants::{self, Crop, Growth, Parcel};
 use crate::progress::{Report, Waiting};
 use crate::projection::from_geo;
 use crate::street::{self, Mark, Plan, Zone};
@@ -65,6 +66,12 @@ pub struct Paint {
     pub trees: Vec<Planted>,
     /// Terre ou herbe : des plantes peuvent y pousser.
     pub soft: Vec<bool>,
+    /// Ce qui pousse sur chaque colonne, et les parcelles cultivées.
+    pub growth: Vec<Growth>,
+    pub parcels: Vec<Parcel>,
+    /// Usure de l'herbe, de 0 (verte) à 1 (terre).
+    pub worn: Vec<f64>,
+    pub scale: f64,
     /// La photo aérienne déjà lue, pour les façades.
     pub photo: Option<ign::Picture>,
     /// Rue, trottoir ou chemin public.
@@ -89,6 +96,8 @@ pub enum Role {
     /// Sol sous les arbres, invisible sur la photo.
     Shade,
     Soil,
+    /// Champ cultivé.
+    Crop,
     /// Fond de l'eau.
     Water,
     Swimming,
@@ -105,6 +114,8 @@ pub enum Cover {
     /// Dalles et béton : lisses.
     Slab,
     Loose,
+    /// Sol d'une parcelle, à sa propre couleur.
+    Field(u16),
 }
 
 /// Teinte moyenne du dégradé des murs.
@@ -249,7 +260,8 @@ fn maps(b: Bounds) -> Map {
         })
     };
     let (supports, answer, shops, plan) = std::thread::scope(|s| {
-        let supports = par::spawn(s, || ign::buildings("BDTOPO_V3:construction_lineaire", b).map_err(|e| e.to_string()));
+        let supports =
+            par::spawn(s, || ign::buildings("BDTOPO_V3:construction_lineaire", b).map_err(|e| e.to_string()));
         let plan = par::spawn(s, || street::paris(b));
         let shops = par::spawn(s, || ign::openstreetmap_tiles(b, &trade));
         let answer = ign::openstreetmap_tiles(b, &query);
@@ -257,7 +269,9 @@ fn maps(b: Bounds) -> Map {
     });
     let mut warnings = Vec::new();
     let supports = supports.unwrap_or_else(|_| {
-        warnings.push("La BD TOPO ne donne pas les murs de soutènement : seuls ceux d'OpenStreetMap sont tracés.".to_string());
+        warnings.push(
+            "La BD TOPO ne donne pas les murs de soutènement : seuls ceux d'OpenStreetMap sont tracés.".to_string(),
+        );
         Vec::new()
     });
     if shops.is_err() {
@@ -380,8 +394,15 @@ fn maps(b: Bounds) -> Map {
     }
 }
 
-/// Classe CoSIA la plus proche de la couleur de légende.
-fn land(rgb: [u8; 3]) -> Role {
+/// Classes de CoSIA que le seul rôle ne distingue pas.
+const FELLED: usize = 11;
+const BRUSH: usize = 12;
+const CROPS: usize = 14;
+const PLOUGHED: usize = 15;
+const VINES: usize = 16;
+
+/// Classe CoSIA la plus proche de la couleur de légende, et son rang.
+fn land(rgb: [u8; 3]) -> (usize, Role) {
     const LEGEND: [([i32; 3], Role); 17] = [
         // Rien de connu, puis neige : la photo donnera la couleur.
         ([255, 255, 255], Role::Paved),
@@ -403,7 +424,8 @@ fn land(rgb: [u8; 3]) -> Role {
         ([176, 130, 144], Role::Soil),
     ];
     let gap = |c: &[i32; 3]| (0..3).map(|k| (c[k] - rgb[k] as i32).pow(2)).sum::<i32>();
-    LEGEND.iter().min_by_key(|(c, _)| gap(c)).unwrap().1
+    let best = (0..LEGEND.len()).min_by_key(|&k| gap(&LEGEND[k].0)).unwrap();
+    (best, LEGEND[best].1)
 }
 
 pub fn hash(x: i64, y: i64, seed: u64) -> f64 {
@@ -695,6 +717,7 @@ fn label((role, cover): Kind) -> &'static str {
         (Role::Shade, _) => "sol sous les arbres",
         (Role::Soil, Cover::Loose) => "sable et sol clair",
         (Role::Soil, _) => "terre",
+        (Role::Crop, _) => "champs",
         (Role::Water, _) => "fond de l'eau",
         (Role::Swimming, _) => "piscines",
         (Role::Built, _) => "sol sous les bâtiments",
@@ -704,16 +727,25 @@ fn label((role, cover): Kind) -> &'static str {
 pub fn paint(site: &Site, catalog: &Catalog, report: Report) -> Result<Paint> {
     let n = site.geo.len();
     let field = Field { w: site.width, l: n / site.width };
-    let names = ["photo aérienne", "nature du sol", "routes"];
+    let names = ["photo aérienne", "nature du sol", "routes", "cultures"];
     let wait = Waiting::new(report, "Téléchargement du sol", &names);
-    let (photo, cosia, map) = std::thread::scope(|s| {
-        let photo = par::spawn(s, || wait.track(names[0], || ign::picture("ORTHOIMAGERY.ORTHOPHOTOS", site.bounds, 0.2)));
+    let (photo, cosia, map, declared) = std::thread::scope(|s| {
+        let photo =
+            par::spawn(s, || wait.track(names[0], || ign::picture("ORTHOIMAGERY.ORTHOPHOTOS", site.bounds, 0.2)));
         let cosia = par::spawn(s, || wait.track(names[1], || ign::land_cover(site.bounds)));
         let ways = par::spawn(s, || wait.track(names[2], || maps(site.bounds)));
-        (par::join(photo), par::join(cosia), par::join(ways))
+        let layer = "RPG.2024:parcelles_graphiques";
+        let fields =
+            par::spawn(s, || wait.track(names[3], || ign::buildings(layer, site.bounds).map_err(|e| e.to_string())));
+        (par::join(photo), par::join(cosia), par::join(ways), par::join(fields))
     });
     let (photo, cosia) = (photo?, cosia?);
     let Map { mut ways, walls, trees: inventory, crossings, shops, lawns, strips, plan, mut warnings } = map;
+
+    let declared = declared.unwrap_or_else(|_| {
+        warnings.push("Le registre parcellaire ne répond pas : champs sans culture précise.".into());
+        Vec::new()
+    });
 
     // Blocs par mètre : la projection BTE agrandit l'horizontale.
     let scale = {
@@ -725,7 +757,8 @@ pub fn paint(site: &Site, catalog: &Catalog, report: Report) -> Result<Paint> {
     // La carte est lissée : aux limites, un mélange de deux couleurs ressemble à une troisième classe.
     // La classe majoritaire autour de chaque bloc élimine ces faux liserés.
     let legend: Vec<Option<[u8; 3]>> = par::map(n, &|i| cosia.sample(site.geo[i][0], site.geo[i][1]));
-    let raw: Vec<Role> = par::map(n, &|i| legend[i].map_or(Role::Lawn, land));
+    let nature: Vec<usize> = par::map(n, &|i| legend[i].map_or(0, |c| land(c).0));
+    let raw: Vec<Role> = par::map(n, &|i| legend[i].map_or(Role::Lawn, |c| land(c).1));
     let mut classes: Vec<Role> = par::map(n, &|i| {
         let (x, z) = ((i % field.w) as i32 + site.x0, (i / field.w) as i32 + site.z0);
         let mut votes: Vec<(usize, Role)> = Vec::new();
@@ -792,6 +825,36 @@ pub fn paint(site: &Site, catalog: &Catalog, report: Report) -> Result<Paint> {
         }
     }
 
+    // Parcelles agricoles déclarées ; à défaut, les champs que voit CoSIA.
+    let mut parcels: Vec<Parcel> = Vec::new();
+    let mut field_of = vec![None; n];
+    let mut pasture = vec![false; n];
+    for f in &declared {
+        let project = |r: &Vec<[f64; 2]>| r.iter().map(|p| from_geo(p[0], p[1])).collect::<Option<Vec<_>>>();
+        let Some(rings) = f.rings.iter().map(project).collect::<Option<build::Rings>>() else { continue };
+        let text = |k: &str| f.props[k].as_str().unwrap_or("");
+        let crop = plants::crop(text("code_cultu"), text("code_group"));
+        for i in build::fill(&rings).into_iter().filter_map(|c| site.cell(&field, c)) {
+            match crop {
+                Some(_) => field_of[i] = Some(parcels.len() as u16),
+                None => pasture[i] = true,
+            }
+        }
+        if let Some(crop) = crop {
+            parcels.push(Parcel { crop, axis: plants::direction(&rings), color: [0.; 3] });
+        }
+    }
+    for (class, crop) in [([CROPS, PLOUGHED], Crop::Cereal), ([VINES, VINES], Crop::Vine)] {
+        let open: Vec<bool> =
+            (0..n).map(|i| class.contains(&nature[i]) && field_of[i].is_none() && !pasture[i]).collect();
+        for cells in field.components(&open).into_iter().filter(|c| c.len() >= 200) {
+            let id = parcels.len() as u16;
+            cells.iter().for_each(|&i| field_of[i] = Some(id));
+            let points: Vec<[f64; 2]> = cells.iter().map(|&i| [(i % field.w) as f64, (i / field.w) as f64]).collect();
+            parcels.push(Parcel { crop, axis: plants::spread(&points), color: [0.; 3] });
+        }
+    }
+
     // Nature de chaque colonne.
     let mut kind: Vec<Kind> = (0..n)
         .map(|i| {
@@ -799,6 +862,9 @@ pub fn paint(site: &Site, catalog: &Catalog, report: Report) -> Result<Paint> {
                 (true, _) => (Role::Built, Cover::Unknown),
                 // Mur, auvent ou décalage entre les deux sources : du sol dur.
                 (false, Role::Built) => (Role::Paved, Cover::Unknown),
+                (false, Role::Soil | Role::Lawn) if field_of[i].is_some() => {
+                    (Role::Crop, Cover::Field(field_of[i].unwrap_or(0)))
+                }
                 (false, Role::Soil) if pale[i] => SAND,
                 (false, r) => (r, Cover::Unknown),
             }
@@ -965,8 +1031,11 @@ pub fn paint(site: &Site, catalog: &Catalog, report: Report) -> Result<Paint> {
         Some(sum)
     });
     let hard = |r: Role| matches!(r, Role::Road | Role::Paved | Role::Walk | Role::Track);
-    let clear: Vec<bool> =
-        par::map(n, &|i| rgb[i].is_some() && top[i] - site.ground[i] < 0.6 && kind[i].0 != Role::Shade);
+    let clear: Vec<bool> = par::map(n, &|i| {
+        rgb[i].is_some()
+            && top[i] - site.ground[i] < if kind[i].0 == Role::Crop { 3.5 } else { 0.6 }
+            && kind[i].0 != Role::Shade
+    });
     let light = |c: Option<[f64; 3]>| c.map_or(0., |c| palette::oklab(c)[0]);
 
     // Ombres : géométrie du LiDAR, puis la photo tranche au bord, où le calcul est imprécis.
@@ -1016,8 +1085,15 @@ pub fn paint(site: &Site, catalog: &Catalog, report: Report) -> Result<Paint> {
         rgb[i].map_or([0.; 3], |c| palette::oklab(std::array::from_fn(|k| (c[k] * gain[k]).min(1.))))
     });
 
+    for (k, parcel) in parcels.iter_mut().enumerate() {
+        let cells: Vec<usize> =
+            (0..n).filter(|&i| kind[i] == (Role::Crop, Cover::Field(k as u16)) && rgb[i].is_some()).collect();
+        parcel.color =
+            std::array::from_fn(|c| quantile(&mut cells.iter().map(|&i| color[i][c]).collect::<Vec<_>>(), 0.5));
+    }
+
     // Prairie : un seul dégradé, du vert à la terre. La photo dit où l'herbe est usée ; ailleurs, elle ondule.
-    let mut out = Paint { cells: vec![0; n], ..Default::default() };
+    let mut out = Paint { cells: vec![0; n], worn: vec![0.; n], scale, ..Default::default() };
     report("Choix des blocs", "herbe");
     let meadow: Vec<usize> = (0..n).filter(|&i| grassy(kind[i])).collect();
     let mask = |r: &dyn Fn(usize) -> bool| (0..n).map(|i| r(i) as u8 as f64).collect::<Vec<f64>>();
@@ -1050,7 +1126,9 @@ pub fn paint(site: &Site, catalog: &Catalog, report: Report) -> Result<Paint> {
         // Le mélange ne se fait qu'entre blocs voisins du dégradé.
         let mix = 0.55 * noise(x / 1.8, z / 1.8, 3) + 0.45 * hash(x as i64, z as i64, 4);
         let last = catalog.meadow.len() - 1;
-        out.cells[i] = first + (v * last as f64 + 1.3 * (mix - 0.5) + 0.5).clamp(0., last as f64) as u16;
+        let step = (v * last as f64 + 1.3 * (mix - 0.5) + 0.5).clamp(0., last as f64) as u16;
+        out.worn[i] = step as f64 / last as f64;
+        out.cells[i] = first + step;
     }
 
     let mut kinds: Vec<Kind> = kind.clone();
@@ -1098,10 +1176,35 @@ pub fn paint(site: &Site, catalog: &Catalog, report: Report) -> Result<Paint> {
                 Role::Water => palette::from_srgb([126, 114, 92]),
                 Role::Swimming => palette::from_srgb([158, 196, 204]),
                 Role::Walk | Role::Track => palette::from_srgb([150, 148, 143]),
-                Role::Path => palette::from_srgb([140, 120, 92]),
+                Role::Path | Role::Crop => palette::from_srgb([140, 120, 92]),
                 _ => palette::from_srgb([120, 120, 118]),
             }
         };
+        // La photo montre la culture, pas la terre qui la porte : seule une vraie teinte de terre ou de paille compte.
+        if role == Role::Crop {
+            let earthy = center[2] > 2.5 && center[1] > -0.5;
+            center = if earthy {
+                [center[0].min(74.), center[1].clamp(0.5, 2.), center[2].max(5.5)]
+            } else {
+                [center[0].clamp(46., 54.), 1.9, 6.]
+            };
+            // Une terre n'a ni joints ni planches : on élargit la teinte plutôt que d'accepter un dessin.
+            for tolerance in [1.8, 2.6, 3.6] {
+                let earth = |b: &&Block| {
+                    let hue = (b.color[1] - center[1]).hypot(b.color[2] - center[2]);
+                    hue < tolerance && (b.color[0] - center[0]).abs() < 8. && b.motif < 3.5
+                };
+                let mut earths: Vec<&Block> = blocks.iter().copied().filter(earth).collect();
+                let apart = |a: Lab, b: Lab| (a[0] - b[0]).hypot(2.5 * (a[1] - b[1]).hypot(a[2] - b[2]));
+                earths.sort_by(|a, b| apart(a.color, center).total_cmp(&apart(b.color, center)));
+                // Une seule terre par champ : rien qui tranche avec la meilleure.
+                if let Some(best) = earths.first().map(|b| b.color) {
+                    earths.retain(|b| apart(b.color, best) < 7.);
+                    blocks = earths;
+                    break;
+                }
+            }
+        }
         // Vu d'avion, le voile de l'air éclaircit le bitume et lui donne une pointe de couleur qu'il n'a pas.
         // Une piste vraiment colorée (cyclable, bus) dépasse largement ce voile et garde sa teinte.
         let mut veil = 0.;
@@ -1158,9 +1261,9 @@ pub fn paint(site: &Site, catalog: &Catalog, report: Report) -> Result<Paint> {
                 }
                 _ => noise(x / 6., z / 6., 1) + noise(x / 2.5, z / 2.5, 2) - 1.,
             };
-            let visible = weight[window.at(i)] > 0. && !detail(i).is_nan();
-            lightness[i] =
-                floor(i) + if visible { detail(i) - base(i) + 0.5 * rough * made } else { 1.8 * rough * made };
+            let visible = weight[window.at(i)] > 0. && !detail(i).is_nan() && role != Role::Crop;
+            lightness[i] = if role == Role::Crop { center[0] } else { floor(i) }
+                + if visible { detail(i) - base(i) + 0.5 * rough * made } else { 1.8 * rough * made };
             if role == Role::Road {
                 lightness[i] += profile[band(i)] * if visible { 0.5 } else { 1. };
             }
@@ -1183,7 +1286,7 @@ pub fn paint(site: &Site, catalog: &Catalog, report: Report) -> Result<Paint> {
         cells.iter().for_each(|&i| lightness[i] -= veil);
         let mut spreads: Vec<f64> = cells.iter().map(|&i| lightness[i]).collect();
         let (low, high) = (quantile(&mut spreads, 0.06), quantile(&mut spreads, 0.94));
-        let spread = (high - low).clamp(4., 18.);
+        let spread = (high - low).clamp(4., if role == Role::Crop { 7. } else { 18. });
         let grain = match cover {
             Cover::Sett => Some(7.),
             Cover::Slab => Some(2.5),
@@ -1289,6 +1392,26 @@ pub fn paint(site: &Site, catalog: &Catalog, report: Report) -> Result<Paint> {
         reached = next;
     }
     out.soft = kind.iter().map(|k| matches!(k.0, Role::Lawn | Role::Shade | Role::Soil)).collect();
+    // Ce qui pousse là : la ville tond ses pelouses, la campagne non.
+    let town = mask(&|i| matches!(kind[i].0, Role::Built | Role::Road | Role::Paved | Role::Walk));
+    let every = vec![1.; n];
+    let (town, _) = field.blur(&town, &every, 25.);
+    let (shade, _) = field.blur(&mask(&|i| kind[i].0 == Role::Shade), &every, 6.);
+    out.growth = (0..n)
+        .map(|i| match kind[i] {
+            _ if out.wall[i] || out.rail[i] || out.slab[i].is_some() || marks[i].is_some() => Growth::None,
+            (Role::Crop, Cover::Field(k)) => Growth::Crop(k),
+            (Role::Shade, _) if shade[i] > 0.7 && town[i] < 0.1 => Growth::Forest,
+            (Role::Shade, _) => Growth::Grove,
+            (Role::Lawn | Role::Soil, Cover::Unknown) => match nature[i] {
+                FELLED | BRUSH => Growth::Scrub,
+                _ if pasture[i] || town[i] < 0.06 => Growth::Meadow,
+                _ => Growth::Lawn,
+            },
+            _ => Growth::None,
+        })
+        .collect();
+    out.parcels = parcels;
     out.trees = trees.unwrap_or_default();
     out.water = water;
     out.photo = Some(photo);
@@ -1345,7 +1468,8 @@ mod tests {
             let cells = if cells.is_empty() { vec![z * field.w + x] } else { cells };
             for sigma in [0.8, 6., 9.] {
                 let window = Window::new(&field, &cells, sigma);
-                let (mut whole, mut part, mut v) = (vec![0.; value.len()], vec![0.; window.size()], vec![0.; window.size()]);
+                let (mut whole, mut part, mut v) =
+                    (vec![0.; value.len()], vec![0.; window.size()], vec![0.; window.size()]);
                 for &i in &cells {
                     (whole[i], part[window.at(i)], v[window.at(i)]) = (1., 1., value[i]);
                 }
