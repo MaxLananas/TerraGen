@@ -340,7 +340,7 @@ fn align(seen: &[f64], at: [f64; 2], heading: f64, horizon: &Horizon) -> Option<
     let mut rank = (0, 0);
     for k in places {
         let p = [at[0] + shift(k)[0], at[1] + shift(k)[1]];
-        let Some(mut roofs) = horizon.roofs(p) else { continue };
+        let Some(mut roofs) = crate::trace::time("recalage : horizon", || horizon.roofs(p)) else { continue };
         // Deux tours à la suite : chaque cap est une simple tranche.
         roofs.extend_from_within(..);
         let penalty = 0.05 * far(k);
