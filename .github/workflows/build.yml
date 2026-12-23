@@ -37,6 +37,7 @@ jobs:
         run: echo "version=$(head -c 12 ~/.rustup/update-hashes/stable-* || echo stable)" >> "$GITHUB_OUTPUT"
 
       # La clé suit aussi ce fichier : changer les options de compilation doit refaire le cache.
+      # Pas de repli sur un ancien cache : ses artefacts s'empileraient et ralentiraient chaque restauration.
       - uses: actions/cache@v5
         with:
           path: |
@@ -44,7 +45,6 @@ jobs:
             ~/.cargo/registry/cache
             target
           key: test-${{ steps.rust.outputs.version }}-${{ hashFiles('Cargo.lock', '**/Cargo.toml', '.github/workflows/build.yml') }}
-          restore-keys: test-${{ steps.rust.outputs.version }}-
 
       - name: Tests
         # `bash` explicite : active pipefail, sinon `tee` masque l'échec de cargo.
