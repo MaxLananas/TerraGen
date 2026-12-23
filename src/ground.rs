@@ -348,7 +348,10 @@ fn maps(b: Bounds) -> Map {
 
 /// Classe CoSIA la plus proche de la couleur de légende.
 fn land(rgb: [u8; 3]) -> Role {
-    const LEGEND: [([i32; 3], Role); 15] = [
+    const LEGEND: [([i32; 3], Role); 17] = [
+        // Rien de connu, puis neige : la photo donnera la couleur.
+        ([255, 255, 255], Role::Paved),
+        ([233, 239, 254], Role::Paved),
         ([206, 112, 121], Role::Built),
         ([166, 170, 183], Role::Paved),
         ([152, 119, 82], Role::Soil),
@@ -604,6 +607,14 @@ pub fn nearest(way: &Way, p: [f64; 2]) -> (f64, Along) {
     (best, along)
 }
 
+/// Sol nu clair : sable, craie, gravier.
+const SAND: Kind = (Role::Soil, Cover::Loose);
+
+/// Sol pris dans le dégradé de l'herbe à la terre.
+fn grassy(k: Kind) -> bool {
+    matches!(k.0, Role::Lawn | Role::Shade | Role::Soil) && k != SAND
+}
+
 fn label((role, cover): Kind) -> &'static str {
     match (role, cover) {
         (Role::Road, Cover::Asphalt) => "rues bitumées",
@@ -616,6 +627,7 @@ fn label((role, cover): Kind) -> &'static str {
         (Role::Path, _) => "chemins",
         (Role::Lawn, _) => "herbe",
         (Role::Shade, _) => "sol sous les arbres",
+        (Role::Soil, Cover::Loose) => "sable et sol clair",
         (Role::Soil, _) => "terre",
         (Role::Water, _) => "fond de l'eau",
         (Role::Swimming, _) => "piscines",
@@ -630,10 +642,7 @@ pub fn paint(site: &Site, catalog: &Catalog, report: Report) -> Result<Paint> {
     let wait = Waiting::new(report, "Téléchargement du sol", &names);
     let (photo, cosia, map) = std::thread::scope(|s| {
         let photo = par::spawn(s, || wait.track(names[0], || ign::picture("ORTHOIMAGERY.ORTHOPHOTOS", site.bounds, 0.2)));
-        let cosia = par::spawn(s, || {
-            let layer = |years: &str| ign::picture(&format!("IGNF_COSIA_{years}"), site.bounds, 0.5);
-            wait.track(names[1], || layer("2024-2026").or_else(|_| layer("2021-2023")))
-        });
+        let cosia = par::spawn(s, || wait.track(names[1], || ign::land_cover(site.bounds)));
         let ways = par::spawn(s, || wait.track(names[2], || maps(site.bounds)));
         (par::join(photo), par::join(cosia), par::join(ways))
     });
@@ -663,6 +672,9 @@ pub fn paint(site: &Site, catalog: &Catalog, report: Report) -> Result<Paint> {
         votes.into_iter().max().unwrap().1
     });
 
+    let blank: Vec<bool> = legend.iter().map(|c| c.is_some_and(ign::Picture::is_blank)).collect();
+    let sea = water::sea(site, &blank, scale);
+    classes.iter_mut().zip(&sea).filter(|(_, wet)| **wet).for_each(|(c, _)| *c = Role::Water);
     let hints: Vec<Hint> = classes
         .iter()
         .map(|c| match c {
@@ -704,6 +716,16 @@ pub fn paint(site: &Site, catalog: &Catalog, report: Report) -> Result<Paint> {
         way.planned = seen.iter().filter(|s| **s).count() * 2 > seen.len();
     }
 
+    // Sable, craie ou gravier clair : le dégradé de l'herbe à la terre les verdirait, la photo dit leur couleur.
+    let soil: Vec<bool> = (0..n).map(|i| classes[i] == Role::Soil && !site.built[i]).collect();
+    let mut pale = vec![false; n];
+    for cells in field.components(&soil).iter().filter(|c| c.len() >= 40) {
+        let seen = cells.iter().filter_map(|&i| photo.sample(site.geo[i][0], site.geo[i][1]));
+        if quantile(&mut seen.map(|c| palette::from_srgb(c)[0]).collect::<Vec<_>>(), 0.5) > 68. {
+            cells.iter().for_each(|&i| pale[i] = true);
+        }
+    }
+
     // Nature de chaque colonne.
     let mut kind: Vec<Kind> = (0..n)
         .map(|i| {
@@ -711,6 +733,7 @@ pub fn paint(site: &Site, catalog: &Catalog, report: Report) -> Result<Paint> {
                 (true, _) => (Role::Built, Cover::Unknown),
                 // Mur, auvent ou décalage entre les deux sources : du sol dur.
                 (false, Role::Built) => (Role::Paved, Cover::Unknown),
+                (false, Role::Soil) if pale[i] => SAND,
                 (false, r) => (r, Cover::Unknown),
             }
         })
@@ -927,7 +950,7 @@ pub fn paint(site: &Site, catalog: &Catalog, report: Report) -> Result<Paint> {
     // Prairie : un seul dégradé, du vert à la terre. La photo dit où l'herbe est usée ; ailleurs, elle ondule.
     let mut out = Paint { cells: vec![0; n], ..Default::default() };
     report("Choix des blocs", "herbe");
-    let meadow: Vec<usize> = (0..n).filter(|&i| matches!(kind[i].0, Role::Lawn | Role::Shade | Role::Soil)).collect();
+    let meadow: Vec<usize> = (0..n).filter(|&i| grassy(kind[i])).collect();
     let mask = |r: &dyn Fn(usize) -> bool| (0..n).map(|i| r(i) as u8 as f64).collect::<Vec<f64>>();
     let channel = |c: usize| color.iter().map(|v| v[c]).collect::<Vec<f64>>();
     let grass = mask(&|i| clear[i] && kind[i].0 == Role::Lawn);
@@ -945,7 +968,7 @@ pub fn paint(site: &Site, catalog: &Catalog, report: Report) -> Result<Paint> {
         })
         .collect();
     // Étalé sur plusieurs blocs : la terre naît de l'herbe, sans bord.
-    let (worn, _) = field.blur(&worn, &mask(&|i| matches!(kind[i].0, Role::Lawn | Role::Shade | Role::Soil)), 2.5);
+    let (worn, _) = field.blur(&worn, &mask(&|i| grassy(kind[i])), 2.5);
     let first = out.blocks.len() as u16;
     out.blocks.extend(catalog.meadow.iter().map(|b| b.state.clone()));
     out.colors.extend(catalog.meadow.iter().map(|b| b.color));
@@ -962,7 +985,7 @@ pub fn paint(site: &Site, catalog: &Catalog, report: Report) -> Result<Paint> {
     }
 
     let mut kinds: Vec<Kind> = kind.clone();
-    kinds.retain(|k| !matches!(k.0, Role::Lawn | Role::Shade | Role::Soil));
+    kinds.retain(|k| !grassy(*k));
     kinds.sort();
     kinds.dedup();
     let total = kinds.len();

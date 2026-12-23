@@ -218,9 +218,9 @@ fn inspect(s: &Scene, reg: &Registry) -> Vec<String> {
     bad
 }
 
-const KEPT: [usize; 7] = [7, 37, 59, 71, 69, 3, 1];
+const KEPT: [usize; 5] = [7, 31, 53, 29, 51];
 /// Zones déjà vues en défaut : bords de mer, et villes sans aucun bâtiment.
-const AGAIN: [usize; 21] = [7, 31, 37, 39, 51, 53, 59, 65, 89, 1, 3, 9, 69, 71, 79, 13, 15, 49, 73, 83, 81];
+const AGAIN: [usize; 20] = [7, 29, 31, 33, 37, 39, 51, 53, 59, 65, 87, 89, 5, 55, 63, 77, 79, 13, 25, 57];
 
 fn pack(data: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
@@ -341,7 +341,7 @@ fn attempt(zone: &Zone, reg: &Registry, catalog: &Catalog, sizes: &Mutex<[usize;
 
 #[test]
 fn zones_au_hasard() {
-    let range = std::env::var("TERRAGEN_VAGUE").unwrap_or("90-135".into());
+    let range = std::env::var("TERRAGEN_VAGUE").unwrap_or("136-175".into());
     let (first, last) = range.split_once('-').expect("première-dernière");
     let (first, last): (usize, usize) = (first.parse().unwrap(), last.parse().unwrap());
     let list: Vec<usize> = if cfg!(windows) { KEPT.to_vec() } else { AGAIN.into_iter().chain(first..=last).collect() };

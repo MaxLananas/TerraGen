@@ -71,6 +71,8 @@ struct Host {
     slowed: Option<Instant>,
     refusals: u32,
     good: usize,
+    /// Dernière demande abandonnée après plusieurs essais.
+    down: Option<Instant>,
     /// Départs encore permis par le quota, à la date de `filled`.
     stock: f64,
     filled: Instant,
@@ -90,6 +92,7 @@ impl Host {
             slowed: None,
             refusals: 0,
             good: 0,
+            down: None,
             stock: f64::MAX,
             filled: Instant::now(),
         }
@@ -114,6 +117,7 @@ impl Host {
 
     fn accept(&mut self) {
         self.refusals = 0;
+        self.down = None;
         self.good += 1;
         self.gap = if self.gap < Duration::from_millis(20) { Duration::ZERO } else { self.gap.mul_f64(0.95) };
         if self.good >= 4 * self.limit {
@@ -352,7 +356,10 @@ fn transfer(url: &str, form: Option<&str>, kind: Kind) -> Result<Vec<u8>> {
             Err(e) => format!("{host} : {e}"),
         };
         broken += 1;
-        if broken >= TRIES {
+        // Un serveur qui vient de tomber n'a droit qu'à un essai : chacun peut coûter une minute.
+        let down = lock(&HOSTS).get(host).is_some_and(|h| h.down.is_some_and(|t| t.elapsed() < Duration::from_secs(120)));
+        if broken >= TRIES || down {
+            lock(&HOSTS).get_mut(host).into_iter().for_each(|h| h.down = Some(Instant::now()));
             return Err(format!("téléchargement impossible : {error}").into());
         }
         let until = Instant::now() + Duration::from_millis(500 << broken);

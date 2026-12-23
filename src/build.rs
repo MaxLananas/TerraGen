@@ -268,8 +268,13 @@ pub fn build(zone: &[[f64; 2]], y_offset: i32, catalog: Option<&Catalog>, report
         }
         older = Some(soil);
     }
-    let ground: Vec<f64> =
-        ground.into_iter().map(|h| h.ok_or("pas de relief connu sur toute la zone")).collect::<std::result::Result<_, _>>()?;
+    // Au large, aucun relevé : la mer, si le reste de la zone y descend.
+    let known = ground::quantile(&mut ground.iter().flatten().copied().collect::<Vec<_>>(), 0.02);
+    let offshore = ground.iter().filter(|h| h.is_none()).count();
+    if offshore == size || (offshore > 0 && known > 6.) {
+        return Err("pas de relief connu sur toute la zone".into());
+    }
+    let ground: Vec<f64> = ground.into_iter().map(|h| h.unwrap_or(known.clamp(-4., 0.5))).collect();
     // Dénivelé d'un bord à l'autre de chaque bloc.
     let slope: Vec<f64> = par::map(size, &|i| {
         let p = [(i as i32 % grid.w + x0) as f64 + 0.5, (i as i32 / grid.w + z0) as f64 + 0.5];
@@ -381,13 +386,19 @@ pub fn build(zone: &[[f64; 2]], y_offset: i32, catalog: Option<&Catalog>, report
         // Si le sol échoue, les photos s'arrêtent aussi.
         let photos = CancelOnDrop(Token::child());
         let token = photos.0.clone();
-        let album = s.spawn(move || job::run(token, || Album::open(early, &useful, &tally(report))));
+        // Sans bâtiment, elles ne serviraient à rien : la recherche déjà partie s'arrête là.
+        let open = move || job::run(token, || Album::open(early, &useful, &tally(report)));
+        let album = built.contains(&true).then(|| s.spawn(open));
         let width = grid.w as usize;
         let site =
             Site { x0, z0, width, bounds, geo: &geo, ground: &ground, slope: &slope, surface: &surface, built: &built };
         let mut paint = crate::trace::time("sol : total", || ground::paint(&site, catalog, report))?;
-        if holes > 0 {
-            let part = (100 * holes).div_ceil(size);
+        if offshore > 0 {
+            let part = (100 * offshore).div_ceil(size);
+            paint.warnings.push(format!("Aucun relief connu sur {part} % de la zone : prise pour la mer."));
+        }
+        if holes > offshore {
+            let part = (100 * (holes - offshore)).div_ceil(size);
             paint.warnings.push(format!(
                 "Pas encore de LiDAR HD sur {part} % de la zone : relief pris dans des relevés plus anciens, moins précis."
             ));
@@ -398,10 +409,10 @@ pub fn build(zone: &[[f64; 2]], y_offset: i32, catalog: Option<&Catalog>, report
             ));
         }
         // Sans photos, on construit quand même ; mais on le dit.
-        let album = match par::join(album) {
-            Outcome::Completed(album) => album,
-            Outcome::Cancelled => None,
-            Outcome::Failed(e) => {
+        let album = match album.map(par::join) {
+            Some(Outcome::Completed(album)) => album,
+            None | Some(Outcome::Cancelled) => None,
+            Some(Outcome::Failed(e)) => {
                 paint.warnings.push(format!("photos de rue indisponibles ({e}) : façades sans fenêtres"));
                 None
             }

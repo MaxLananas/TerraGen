@@ -187,6 +187,18 @@ fn is_sea(cells: &[usize], site: &Site, field: &Field, scale: f64) -> bool {
         && quantile(&mut height, 0.5) < 6.
 }
 
+/// CoSIA laisse la mer en blanc, avec la plage : l'eau en est la partie plate, tout en bas. Son niveau est celui de
+/// la marée le jour du relevé.
+pub fn sea(site: &Site, blank: &[bool], scale: f64) -> Vec<bool> {
+    let known = |i: &usize| blank[*i] && !site.built[*i];
+    let mut height: Vec<f64> = (0..blank.len()).filter(known).map(|i| site.ground[i]).collect();
+    let low = quantile(&mut height, 0.1);
+    let wet = |i: usize| known(&i) && site.ground[i] < low + 0.6;
+    let sea: Vec<bool> = (0..blank.len()).map(|i| low < 3. && wet(i)).collect();
+    let enough = sea.iter().filter(|w| **w).count() as f64 > 150. * scale * scale;
+    if enough { sea } else { vec![false; blank.len()] }
+}
+
 /// Prolonge la mer hors de la zone : le bord de la sélection n'est pas un rivage.
 fn extend_sea(sea: &[bool], field: &Field, far: &mut [bool]) {
     let wide = field.w + 2 * PAD as usize;
@@ -496,21 +508,38 @@ mod tests {
 
     const FIELD: Field = Field { w: 40, l: 30 };
 
-    fn sea(cells: &[usize], ground: f64, top: Option<f64>) -> bool {
+    fn with<T>(ground: &[f64], top: Option<f64>, test: impl Fn(&Site) -> T) -> T {
         let n = FIELD.w * FIELD.l;
-        let (ground, surface) = (vec![ground; n], vec![top; n]);
-        let site = Site {
+        let surface = vec![top; n];
+        test(&Site {
             x0: 0,
             z0: 0,
             width: FIELD.w,
             bounds: Bounds { lon0: 0., lat0: 0., lon1: 0., lat1: 0. },
             geo: &vec![[0.; 2]; n],
-            ground: &ground,
+            ground,
             slope: &vec![0.; n],
             surface: &surface,
             built: &vec![false; n],
-        };
-        is_sea(cells, &site, &FIELD, 1.)
+        })
+    }
+
+    fn sea(cells: &[usize], ground: f64, top: Option<f64>) -> bool {
+        with(&[ground; FIELD.w * FIELD.l], top, |site| is_sea(cells, site, &FIELD, 1.))
+    }
+
+    #[test]
+    fn l_eau_est_le_bas_plat_de_ce_que_la_carte_ignore() {
+        // Mer à -3,3 m sur quinze rangées, puis une plage qui monte de 10 cm par bloc.
+        let beach = |i: usize| (i / FIELD.w).saturating_sub(14) as f64;
+        let ground: Vec<f64> = (0..FIELD.w * FIELD.l).map(|i| -3.3 + 0.1 * beach(i)).collect();
+        let blank = vec![true; ground.len()];
+        let wet = with(&ground, None, |site| super::sea(site, &blank, 1.));
+        assert!((0..ground.len()).all(|i| wet[i] == (beach(i) < 6.)));
+        // En altitude, un blanc de la carte n'est qu'un oubli.
+        let high: Vec<f64> = ground.iter().map(|h| h + 200.).collect();
+        assert!(!with(&high, None, |site| super::sea(site, &blank, 1.)).contains(&true));
+        assert!(!with(&ground, None, |site| super::sea(site, &vec![false; blank.len()], 1.)).contains(&true));
     }
 
     #[test]

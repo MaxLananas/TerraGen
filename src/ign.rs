@@ -53,18 +53,22 @@ const OVERPASS: [&str; 4] = [
 /// Dernier échec de chaque serveur : ceux qui viennent de faillir passent après les autres.
 static FAILED: Mutex<[Option<Instant>; 4]> = Mutex::new([None; 4]);
 
-/// Ordre des demandes. Le serveur principal refuse celles trop rapprochées : on y revient entre les autres.
-fn turns(failed: &[Option<Instant>; 4], now: Instant) -> [usize; 6] {
+/// Ordre des demandes, et silence au bout duquel on interroge aussi le serveur suivant.
+fn turns(failed: &[Option<Instant>; 4], now: Instant) -> (Vec<usize>, Duration) {
+    let recent = |k: usize| failed[k].filter(|t| now.duration_since(*t) < Duration::from_secs(300));
     let mut order = [0, 1, 2, 3];
-    order.sort_by_key(|&k| failed[k].filter(|t| now.duration_since(*t) < Duration::from_secs(300)));
+    order.sort_by_key(|&k| recent(k));
     let [a, b, c, d] = order;
-    [a, b, c, 0, d, 0]
+    // Tous viennent de faillir : un seul essai chacun, presque ensemble.
+    if recent(a).is_some() {
+        return (order.to_vec(), Duration::from_secs(1));
+    }
+    // Le serveur principal refuse les demandes trop rapprochées : on y revient entre les autres.
+    (vec![a, b, c, 0, d, 0], Duration::from_secs(4))
 }
 
 /// Requête OpenStreetMap : plusieurs serveurs se relaient, le premier qui répond l'emporte.
 pub fn openstreetmap(query: &str) -> Result<Value> {
-    /// Silence au bout duquel on interroge aussi le serveur suivant.
-    const SILENCE: Duration = Duration::from_secs(4);
     // Les serveurs surchargés renvoient parfois une page d'erreur avec un code 200.
     let valid = |data: &[u8]| {
         serde_json::from_slice::<Value>(data).ok().filter(|v| v["elements"].is_array() && v["remark"].is_null())
@@ -86,7 +90,7 @@ pub fn openstreetmap(query: &str) -> Result<Value> {
         };
         let note = |k: usize, at: Option<Instant>| FAILED.lock().unwrap_or_else(PoisonError::into_inner)[k] = at;
         let start = Instant::now();
-        let turns = turns(&FAILED.lock().unwrap_or_else(PoisonError::into_inner), start);
+        let (turns, silence) = turns(&FAILED.lock().unwrap_or_else(PoisonError::into_inner), start);
         let (mut asked, mut answered, mut next) = (0, 0, start);
         while answered < turns.len() && start.elapsed() < Duration::from_secs(70) {
             job::check();
@@ -94,7 +98,7 @@ pub fn openstreetmap(query: &str) -> Result<Value> {
             if asked < turns.len() && (Instant::now() >= next || asked == answered) {
                 ask(turns[asked]);
                 asked += 1;
-                next = Instant::now() + SILENCE;
+                next = Instant::now() + silence;
             }
             let Ok((k, answer)) = receiver.recv_timeout(Duration::from_millis(50)) else { continue };
             answered += 1;
@@ -286,6 +290,17 @@ fn grid(layer: &str, b: Bounds) -> Result<Raster> {
     Ok(Raster { x0, y1, px, width, height, data })
 }
 
+/// Couverture du sol CoSIA. La carte récente est blanche dans les départements qu'elle ne couvre pas encore :
+/// l'ancienne la complète. Ce qui reste blanc est surtout la mer.
+pub fn land_cover(b: Bounds) -> Result<Picture> {
+    let layer = |years: &str| picture(&format!("IGNF_COSIA_{years}"), b, 0.5);
+    let Ok(mut map) = layer("2024-2026") else { return layer("2021-2023") };
+    if map.has_blank() {
+        map.fill(&layer("2021-2023")?);
+    }
+    Ok(map)
+}
+
 /// Image géoréférencée (photo aérienne, carte de couverture du sol).
 pub struct Picture {
     x0: f64,
@@ -319,6 +334,21 @@ pub fn picture(layer: &str, b: Bounds, size: f64) -> Result<Picture> {
 }
 
 impl Picture {
+    /// Une carte de l'IGN est blanche là où elle ne sait rien.
+    pub fn is_blank(color: [u8; 3]) -> bool {
+        color.iter().all(|v| *v > 244)
+    }
+
+    pub fn has_blank(&self) -> bool {
+        self.image.pixels().any(|p| Picture::is_blank(p.0))
+    }
+
+    /// Bouche les blancs avec `other`, une image de même emprise et de même finesse.
+    pub fn fill(&mut self, other: &Picture) {
+        let blank = self.image.pixels_mut().zip(other.image.pixels()).filter(|(p, _)| Picture::is_blank(p.0));
+        blank.for_each(|(p, old)| *p = *old);
+    }
+
     pub fn sample(&self, lon: f64, lat: f64) -> Option<[u8; 3]> {
         let [mx, my] = mercator(lon, lat);
         let (x, y) = ((mx - self.x0) / self.px, (self.y1 - my) / self.px);
@@ -338,7 +368,8 @@ impl Raster {
         let (fx, fy) = (x.fract(), y.fract());
         let at = |i: usize, j: usize| {
             let v = self.data[j * self.width + i] as f64;
-            (-500. ..9000.).contains(&v).then_some(v)
+            // Au bord d'un trou, le serveur mélange l'altitude et sa valeur « rien », très négative.
+            (-60. ..9000.).contains(&v).then_some(v)
         };
         let top = at(i, j)? * (1. - fx) + at(i + 1, j)? * fx;
         let bottom = at(i, j + 1)? * (1. - fx) + at(i + 1, j + 1)? * fx;
@@ -422,11 +453,27 @@ mod tests {
     #[test]
     fn un_serveur_en_panne_passe_apres_les_autres() {
         let now = Instant::now();
-        assert_eq!(turns(&[None; 4], now), [0, 1, 2, 0, 3, 0]);
+        assert_eq!(turns(&[None; 4], now).0, [0, 1, 2, 0, 3, 0]);
         let before = now.checked_sub(Duration::from_secs(20)).unwrap_or(now);
-        assert_eq!(turns(&[Some(before), Some(now), None, None], now), [2, 3, 0, 0, 1, 0]);
+        assert_eq!(turns(&[Some(before), Some(now), None, None], now).0, [2, 3, 0, 0, 1, 0]);
+        assert_eq!(turns(&[Some(now), Some(before), Some(now), Some(now)], now).0, [1, 0, 2, 3]);
         // Une panne ancienne est oubliée.
-        assert_eq!(turns(&[Some(before), None, None, None], before + Duration::from_secs(301)), [0, 1, 2, 0, 3, 0]);
+        assert_eq!(turns(&[Some(before), None, None, None], before + Duration::from_secs(301)).0, [0, 1, 2, 0, 3, 0]);
+    }
+
+    #[test]
+    fn les_blancs_d_une_carte_viennent_de_l_ancienne() {
+        let map = |colors: [[u8; 3]; 3]| Picture {
+            x0: 0.,
+            y1: 0.,
+            px: 1.,
+            image: image::RgbImage::from_raw(3, 1, colors.concat()).unwrap(),
+        };
+        // La neige est presque blanche, mais c'est une réponse.
+        let mut new = map([[255; 3], [233, 239, 254], [255; 3]]);
+        assert!(new.has_blank());
+        new.fill(&map([[76, 145, 41], [76, 145, 41], [255; 3]]));
+        assert_eq!(new.image.into_raw(), [[76, 145, 41], [233, 239, 254], [255; 3]].concat());
     }
 
     #[test]
@@ -454,60 +501,5 @@ mod tests {
         let all = parts(2 * TILE + 5, TILE + 1);
         assert_eq!(all.len(), 6);
         assert_eq!(all.iter().map(|p| p.w * p.h).sum::<usize>(), (2 * TILE + 5) * (TILE + 1));
-    }
-}
-
-#[cfg(test)]
-mod sonde {
-    use super::*;
-    use std::io::Write as _;
-
-    #[test]
-    fn mer() {
-        let mut out = String::new();
-        for (name, lat, lon) in [
-            ("Nice", 43.69422, 7.26881),
-            ("Bonifacio", 41.38656, 9.15672),
-            ("large Nice", 43.688, 7.268),
-            ("Port-Vendres", 42.5190, 3.1065),
-            ("Pilat", 44.588, -1.2145),
-            ("Etretat", 49.7085, 0.1995),
-            ("Tours", 47.39836, 0.68711),
-            ("Avignon", 43.95197, 4.80730),
-        ] {
-            let b = Bounds { lon0: lon - 0.0004, lat0: lat - 0.0003, lon1: lon + 0.0004, lat1: lat + 0.0003 };
-            out += &format!("== {name}\n");
-            for years in ["2024-2026", "2021-2023"] {
-                match picture(&format!("IGNF_COSIA_{years}"), b, 0.5) {
-                    Ok(p) => {
-                        let mut c = std::collections::HashMap::new();
-                        p.image.pixels().for_each(|p| *c.entry(p.0).or_insert(0) += 1);
-                        let mut c: Vec<_> = c.into_iter().collect();
-                        c.sort_by_key(|c| -c.1);
-                        let all: i32 = c.iter().map(|c| c.1).sum();
-                        out += &format!("cosia {years} {:?}\n", c.iter().take(4).map(|c| (c.0, 100 * c.1 / all)).collect::<Vec<_>>());
-                    }
-                    Err(e) => out += &format!("cosia {years} {}\n", e.to_string().chars().take(100).collect::<String>()),
-                }
-            }
-            for (kind, r) in [("hd", lidar("MNT", b)), ("mns", lidar("MNS", b)), ("ancien", older("MNT", b))] {
-                if let Ok(r) = r {
-                    let mut v = r.data.clone();
-                    v.sort_by(f32::total_cmp);
-                    let at = |q: usize| v[(v.len() - 1) * q / 10];
-                    out += &format!("{kind} {:.2} {:.2} {:.2} {:.2} {:.2}\n", at(0), at(1), at(5), at(9), at(10));
-                }
-            }
-            for layer in ["surface_hydrographique", "plan_d_eau", "limite_terre_mer", "zone_d_estran"] {
-                match buildings(&format!("BDTOPO_V3:{layer}"), b) {
-                    Ok(f) => {
-                        let say = |f: &Footprint| format!("{}/{}/{}", f.props["nature"], f.props["type_de_limite"], f.rings.iter().map(Vec::len).sum::<usize>());
-                        out += &format!("{layer} {:?}\n", f.iter().map(say).collect::<Vec<_>>());
-                    }
-                    Err(e) => out += &format!("{layer} {}\n", e.to_string().chars().take(60).collect::<String>()),
-                }
-            }
-        }
-        let _ = std::io::stdout().write_all(format!("\n::notice::{}\n", out.replace('%', "%25").replace('\n', "%0A")).as_bytes());
     }
 }
