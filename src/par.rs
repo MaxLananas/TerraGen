@@ -6,6 +6,7 @@
 //! change. `f` doit être indépendant de l'indice (`i` ne lit que ses propres
 //! entrées et écrit à sa propre case).
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 
 /// Nombre de fils de calcul utiles, borné par le matériel disponible.
@@ -42,6 +43,28 @@ where
     })
 }
 
+/// Comme `map`, pour des tâches peu nombreuses et de durées très inégales : chaque fil
+/// prend la suivante dès qu'il a fini.
+pub fn each<T: Send>(n: usize, f: &(dyn Fn(usize) -> T + Sync)) -> Vec<T> {
+    let next = AtomicUsize::new(0);
+    let mut done: Vec<(usize, T)> = thread::scope(|s| {
+        let work = || {
+            let mut out = Vec::new();
+            loop {
+                let i = next.fetch_add(1, Ordering::Relaxed);
+                if i >= n {
+                    return out;
+                }
+                out.push((i, f(i)));
+            }
+        };
+        let jobs: Vec<_> = (0..threads().min(n)).map(|_| s.spawn(work)).collect();
+        jobs.into_iter().flat_map(|j| j.join().unwrap_or_else(|e| std::panic::resume_unwind(e))).collect()
+    });
+    done.sort_by_key(|d| d.0);
+    done.into_iter().map(|d| d.1).collect()
+}
+
 /// En dessous, lancer des fils coûte plus que le calcul.
 const SMALL: usize = 1 << 14;
 
@@ -69,6 +92,12 @@ mod tests {
         let seq: Vec<u64> = (0..997u64).map(|i| i.wrapping_mul(i).wrapping_add(1)).collect();
         let par = map(997, &|i| (i as u64).wrapping_mul(i as u64).wrapping_add(1));
         assert_eq!(seq, par);
+    }
+
+    #[test]
+    fn chacun_dans_l_ordre() {
+        assert_eq!(each(100, &|i| i * 3), (0..100).map(|i| i * 3).collect::<Vec<_>>());
+        assert!(each(0, &|i| i).is_empty());
     }
 
     #[test]

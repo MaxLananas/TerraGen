@@ -64,6 +64,8 @@ pub struct Paint {
     pub trees: Vec<Planted>,
     /// Terre ou herbe : des plantes peuvent y pousser.
     pub soft: Vec<bool>,
+    /// La photo aérienne déjà lue, pour les façades.
+    pub photo: Option<ign::Picture>,
     /// Rue, trottoir ou chemin public.
     pub street: Vec<bool>,
     pub warnings: Vec<String>,
@@ -1062,6 +1064,7 @@ pub fn paint(site: &Site, catalog: &Catalog, report: Report) -> Result<Paint> {
     out.soft = kind.iter().map(|k| matches!(k.0, Role::Lawn | Role::Shade | Role::Soil)).collect();
     out.trees = trees.unwrap_or_default();
     out.water = water;
+    out.photo = Some(photo);
     out.warnings = warnings;
     Ok(out)
 }

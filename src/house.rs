@@ -2,6 +2,8 @@
 //! imite son voisin le plus proche ; côté cour, il reste nu. L'intérieur reste vide,
 //! seulement assombri derrière les fenêtres.
 
+use crate::par;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use crate::build::{Column, Rings};
 use crate::ground::hash;
 use crate::palette::{self, Block, Catalog, Lab};
@@ -37,7 +39,7 @@ pub struct Town<'a> {
     pub own: &'a [u32],
     /// Voie publique, où donnent les portes et les belles façades.
     pub street: &'a [bool],
-    pub photo: &'a dyn Fn(usize) -> Option<Lab>,
+    pub photo: &'a (dyn Fn(usize) -> Option<Lab> + Sync),
     pub catalog: &'a Catalog,
     pub album: Option<&'a Album>,
 }
@@ -169,7 +171,7 @@ impl Town<'_> {
     }
 
     /// Bâtit tout ; renvoie les blocs et le plus haut bloc de chaque colonne bâtie.
-    pub fn raise(&self, plots: &[Plot], progress: &dyn Fn(usize)) -> (Decor, Vec<Option<i32>>) {
+    pub fn raise(&self, plots: &[Plot], progress: &(dyn Fn(usize) + Sync)) -> (Decor, Vec<Option<i32>>) {
         let mut site = Site { blocks: HashMap::new(), states: Vec::new(), index: HashMap::new() };
         let mut tops = vec![None; self.own.len()];
         // Enduit, pierre de taille, zinc : des blocs lisses, sans dessin qui se répète.
@@ -179,12 +181,13 @@ impl Town<'_> {
         for (i, &id) in self.own.iter().enumerate().filter(|(i, id)| **id != NONE && self.columns[*i].is_some()) {
             members[id as usize].push(i);
         }
-        let shells: Vec<Option<Shell>> = (0..plots.len())
-            .map(|id| {
-                progress(id);
-                self.shell(id as u32, &plots[id], &members[id])
-            })
-            .collect();
+        // Les bâtiments se lisent indépendamment les uns des autres : un par fil.
+        let done = AtomicUsize::new(0);
+        let shells: Vec<Option<Shell>> = par::each(plots.len(), &|id| {
+            let shell = self.shell(id as u32, &plots[id], &members[id]);
+            progress(done.fetch_add(1, Ordering::Relaxed));
+            shell
+        });
         let looks: Vec<Look> = shells
             .iter()
             .enumerate()

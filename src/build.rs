@@ -382,7 +382,7 @@ pub fn build(zone: &[[f64; 2]], y_offset: i32, catalog: Option<&Catalog>, report
             .zip(&votes)
             .map(|(p, v)| Plot { rings: &shapes[p.3].rings, gutter: p.0.gutter, props: card(v) })
             .collect();
-        let photo = ign::picture("ORTHOIMAGERY.ORTHOPHOTOS", bounds, 0.2)?;
+        let photo = paint.photo.take().ok_or("photo aérienne absente")?;
         let color = |i: usize| photo.sample(geo[i][0], geo[i][1]).map(palette::from_srgb);
         // Une photo sert si un bâtiment est à portée de lecture.
         let useful = |p: [f64; 2]| {

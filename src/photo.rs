@@ -47,6 +47,7 @@ struct Relief {
     w: usize,
     h: usize,
     data: Vec<f32>,
+    top: f64,
 }
 
 impl Relief {
@@ -58,7 +59,9 @@ impl Relief {
             let g = frame.geo([x0 + ((k % w) as f64 + 0.5) * STEP, y0 + ((k / w) as f64 + 0.5) * STEP]);
             raster.sample(g[0], g[1]).map_or(f32::NAN, |v| v as f32)
         };
-        Relief { x0, y0, w, h, data: par::map(w * h, at) }
+        let data = par::map(w * h, at);
+        let top = data.iter().fold(f32::MIN, |m, &v| m.max(v)) as f64;
+        Relief { x0, y0, w, h, data, top }
     }
 
     fn at(&self, x: f64, y: f64) -> Option<f64> {
@@ -191,12 +194,18 @@ fn align(seen: &[f64], at: [f64; 2], heading: f64, surface: &Relief, soil: &Reli
         let eye = soil.at(p[0], p[1])? + EYE;
         let toward = |k: usize| {
             let (sin, cos) = (k as f64 / AROUND as f64 * TAU).sin_cos();
-            let slope = (4..(REACH / STEP) as usize)
-                .filter_map(|s| {
-                    let r = s as f64 * STEP;
-                    Some((surface.at(p[0] + sin * r, p[1] + cos * r)? - eye) / r)
-                })
-                .fold(-0.1, f64::max);
+            let above = surface.top - eye;
+            let mut slope = -0.1f64;
+            for s in 4..(REACH / STEP) as usize {
+                let r = s as f64 * STEP;
+                // Plus loin, même le point le plus haut du secteur ne dépasserait plus : inutile de continuer.
+                if above / if above > 0. { r } else { REACH } <= slope {
+                    break;
+                }
+                if let Some(h) = surface.at(p[0] + sin * r, p[1] + cos * r) {
+                    slope = slope.max((h - eye) / r);
+                }
+            }
             slope.atan().to_degrees().clamp(-5., 80.)
         };
         Some((0..AROUND).map(toward).collect())
@@ -212,7 +221,18 @@ fn align(seen: &[f64], at: [f64; 2], heading: f64, surface: &Relief, soil: &Reli
                 let k = (c as i64 - AROUND as i64 / 2 + start).rem_euclid(AROUND as i64) as usize;
                 (roofs[k] - seen[c]).abs().min(12.)
             };
-            let error = (0..AROUND).map(gap).sum::<f64>() / AROUND as f64 + 0.05 * shift[0].hypot(shift[1]);
+            let penalty = 0.05 * shift[0].hypot(shift[1]);
+            let (mut sum, mut error) = (0., f64::MAX);
+            for c in 0..AROUND {
+                sum += gap(c);
+                // Les écarts ne font que s'ajouter : on abandonne dès que ce cap ne peut plus gagner.
+                if c % 32 == 31 || c == AROUND - 1 {
+                    error = sum / AROUND as f64 + penalty;
+                    if best.is_some_and(|b| error >= b.2) {
+                        break;
+                    }
+                }
+            }
             if best.is_none_or(|b| error < b.2) {
                 best = Some((p, start as f64 / 2., error));
             }
@@ -304,12 +324,19 @@ impl Album {
 
     fn image(&self, k: usize) -> Option<Arc<RgbImage>> {
         const KEPT: usize = 40;
-        let mut opened = self.opened.lock().unwrap();
-        let entry = match opened.iter().position(|o| o.0 == k) {
-            Some(i) => opened.remove(i),
+        let find = |opened: &mut Vec<(usize, Arc<RgbImage>)>| {
+            let i = opened.iter().position(|o| o.0 == k)?;
+            Some(opened.remove(i))
+        };
+        let known = find(&mut self.opened.lock().unwrap());
+        // Décodée hors du verrou : les autres fils continuent pendant ce temps.
+        let entry = match known {
+            Some(entry) => entry,
             None => (k, Arc::new(image::load_from_memory(&self.shots[k].file).ok()?.to_rgb8())),
         };
         let image = entry.1.clone();
+        let mut opened = self.opened.lock().unwrap();
+        find(&mut opened);
         opened.push(entry);
         if opened.len() > KEPT {
             opened.remove(0);
