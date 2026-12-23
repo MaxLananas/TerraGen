@@ -8,6 +8,7 @@ Application Rust (egui) : une zone de France choisie sur une carte devient un `.
 cargo build --release --examples --bins
 cargo test --release
 cargo test --release --test mesures -- --ignored --nocapture   # banc sur les zones de référence, cache froid puis chaud
+TERRAGEN_VAGUE=0-47 cargo test --release --test vagues -- --ignored --nocapture   # lieux au hasard en France, anomalies signalées
 cargo clippy --release
 cargo fmt -p terragen          # jamais sur crates/mc-exporter
 ./target/release/terragen gen out/zone.schem <lat,lon> <lat,lon> <lat,lon>...

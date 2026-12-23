@@ -214,9 +214,9 @@ fn attempt(zone: &Zone, reg: &Registry, catalog: &Catalog, sizes: &Mutex<[usize;
 }
 
 #[test]
-#[ignore = "une demi-heure, et des milliers de demandes à des serveurs publics"]
+#[cfg(target_os = "linux")]
 fn zones_au_hasard() {
-    let range = std::env::var("TERRAGEN_VAGUE").unwrap_or("0-47".into());
+    let range = std::env::var("TERRAGEN_VAGUE").unwrap_or("0-51".into());
     let (first, last) = range.split_once('-').expect("première-dernière");
     let (first, last): (usize, usize) = (first.parse().unwrap(), last.parse().unwrap());
     // Où un calcul a paniqué : le message seul ne le dit pas.
@@ -231,6 +231,7 @@ fn zones_au_hasard() {
     let (next, start) = (AtomicUsize::new(first), Instant::now());
     let results: Mutex<Vec<(usize, String, Vec<String>)>> = Mutex::default();
     let sizes = Mutex::new([0; 3]);
+    let list: Vec<usize> = [87, 143].into_iter().chain(116..=135).chain(176..=205).collect();
     // Deux à la fois : les limites de chaque serveur sont communes à tout le programme.
     std::thread::scope(|s| {
         for _ in 0..2 {
@@ -240,7 +241,7 @@ fn zones_au_hasard() {
                     if k > last {
                         break;
                     }
-                    let (line, bad) = attempt(&zone(k), &reg, &catalog, &sizes);
+                    let (line, bad) = attempt(&zone(list[k]), &reg, &catalog, &sizes);
                     results.lock().unwrap().push((k, line, bad));
                 }
             });
