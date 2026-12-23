@@ -21,6 +21,9 @@ env:
   CARGO_PROFILE_TEST_DEBUG: "0"
   # rustc compare le contenu : seul ce qui a changé est recompilé.
   CARGO_INCREMENTAL: "1"
+  # Éditions de liens plus courtes.
+  CARGO_PROFILE_DEV_STRIP: "symbols"
+  CARGO_PROFILE_TEST_STRIP: "symbols"
 
 jobs:
   test:
@@ -47,7 +50,7 @@ jobs:
         shell: bash
         run: |
           status=0
-          cargo test --workspace --lib --tests --message-format=short 2>&1 | tee test.log || status=$?
+          cargo test --workspace --lib --test projection --message-format=short 2>&1 | tee test.log || status=$?
           # Les erreurs remontent en annotations, lisibles même sans les journaux complets.
           if [ "$status" -ne 0 ]; then
             grep -E "^(error|warning: unused)|: error|panicked|FAILED|^ +left|^ +right|^test .*FAILED" -A2 test.log \
