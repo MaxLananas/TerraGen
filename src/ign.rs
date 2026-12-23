@@ -4,8 +4,10 @@ use crate::{Result, paths};
 use serde_json::Value;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
+use std::io::Read;
 use std::path::Path;
 use std::sync::LazyLock;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 const EARTH: f64 = 6378137.0;
@@ -46,17 +48,57 @@ fn mercator(lon: f64, lat: f64) -> [f64; 2] {
 static AGENT: LazyLock<ureq::Agent> = LazyLock::new(|| {
     ureq::Agent::config_builder()
         .timeout_connect(Some(Duration::from_secs(15)))
-        .timeout_global(Some(Duration::from_secs(180)))
+        // L'IGN laisse parfois une demande sans réponse : mieux vaut la refaire que l'attendre.
+        .timeout_recv_response(Some(Duration::from_secs(30)))
+        // Pas de durée totale : une connexion lente finit son fichier, une connexion muette est relancée.
+        .timeout_per_read(Some(Duration::from_secs(30)))
         .build()
         .into()
 });
 
+/// Octets reçus depuis le lancement, et téléchargements en cours.
+static RECEIVED: AtomicU64 = AtomicU64::new(0);
+static ACTIVE: AtomicUsize = AtomicUsize::new(0);
+
+pub fn traffic() -> (u64, usize) {
+    (RECEIVED.load(Ordering::Relaxed), ACTIVE.load(Ordering::Relaxed))
+}
+
+/// Compte un téléchargement tant qu'il existe, même s'il échoue.
+struct Active;
+
+impl Active {
+    fn new() -> Self {
+        ACTIVE.fetch_add(1, Ordering::Relaxed);
+        Active
+    }
+}
+
+impl Drop for Active {
+    fn drop(&mut self) {
+        ACTIVE.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+fn body(mut response: ureq::http::Response<ureq::Body>) -> std::result::Result<Vec<u8>, ureq::Error> {
+    let mut reader = response.body_mut().with_config().limit(200 << 20).reader();
+    let (mut data, mut part) = (Vec::new(), vec![0; 1 << 16]);
+    loop {
+        let n = reader.read(&mut part)?;
+        if n == 0 {
+            return Ok(data);
+        }
+        RECEIVED.fetch_add(n as u64, Ordering::Relaxed);
+        data.extend_from_slice(&part[..n]);
+    }
+}
+
 pub fn download(url: &str) -> Result<Vec<u8>> {
+    let _active = Active::new();
     let mut last = None;
     for attempt in 0..3 {
         std::thread::sleep(Duration::from_secs(attempt));
-        let body = AGENT.get(url).call().and_then(|mut r| r.body_mut().with_config().limit(200 << 20).read_to_vec());
-        match body {
+        match AGENT.get(url).call().and_then(body) {
             Ok(data) => return Ok(data),
             // 429 : trop de demandes à la fois, on réessaie.
             Err(e @ ureq::Error::StatusCode(400..=428 | 430..=499)) => return Err(e.into()),
@@ -123,6 +165,7 @@ pub fn openstreetmap(query: &str) -> Result<Value> {
         let ask = |server: &'static str| {
             let (sender, query) = (sender.clone(), query.to_string());
             std::thread::spawn(move || {
+                let _active = Active::new();
                 let sent = AGENT
                     .post(server)
                     .config()
@@ -130,7 +173,7 @@ pub fn openstreetmap(query: &str) -> Result<Value> {
                     .build()
                     .header("User-Agent", concat!("terragen/", env!("CARGO_PKG_VERSION")))
                     .send_form([("data", query)])
-                    .and_then(|mut r| r.body_mut().with_config().limit(200 << 20).read_to_vec());
+                    .and_then(body);
                 let _ = sender.send(sent.ok());
             });
         };
@@ -274,12 +317,16 @@ fn mosaic(
     Ok(out)
 }
 
-/// Grille LiDAR HD : `MNT` (sol) ou `MNS` (dessus de tout), à 50 cm.
-pub fn lidar(kind: &str, b: Bounds) -> Result<Raster> {
-    let [x0, y0] = mercator(b.lon0, b.lat0);
-    let [x1, y1] = mercator(b.lon1, b.lat1);
+/// Grille LiDAR HD : `MNT` (sol) ou `MNS` (dessus de tout), à 50 cm, élargie de `margin` mètres.
+pub fn lidar(kind: &str, b: Bounds, margin: f64) -> Result<Raster> {
+    let [left, bottom] = mercator(b.lon0, b.lat0);
+    let [right, top] = mercator(b.lon1, b.lat1);
     let px = PIXEL / ((b.lat0 + b.lat1) / 2.).to_radians().cos();
-    let (width, height) = (((x1 - x0) / px).ceil() as usize, ((y1 - y0) / px).ceil() as usize);
+    // Un nombre entier de pixels : la grille du centre reste la même, avec ou sans marge.
+    let more = (margin / PIXEL).ceil() as usize;
+    let (x0, y1) = (left - more as f64 * px, top + more as f64 * px);
+    let across = |span: f64| (span / px).ceil() as usize + 2 * more;
+    let (width, height) = (across(right - left), across(top - bottom));
     let raw = mosaic(
         &format!(
             "https://data.geopf.fr/wms-r/wms?SERVICE=WMS&VERSION=1.3.0&REQUEST=GetMap\
@@ -312,12 +359,14 @@ pub fn picture(layer: &str, b: Bounds, size: f64) -> Result<Picture> {
     let px = size / ((b.lat0 + b.lat1) / 2.).to_radians().cos();
     let (width, height) = (((x1 - x0) / px).ceil(), ((y1 - y0) / px).ceil());
     let (width, height) = (width as usize, height as usize);
+    // La photo est quinze fois plus légère en JPEG ; une carte à légende doit garder ses couleurs exactes.
+    let format = if layer.starts_with("ORTHOIMAGERY") { "image/jpeg" } else { "image/png" };
     let raw = mosaic(
         &format!(
             "https://data.geopf.fr/wms-r/wms?SERVICE=WMS&VERSION=1.3.0&REQUEST=GetMap&LAYERS={layer}&STYLES=\
              &CRS=EPSG:3857"
         ),
-        "image/png",
+        format,
         [x0, y1],
         px,
         [width, height],

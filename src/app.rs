@@ -6,6 +6,7 @@ use crate::{Result, build, ign, minecraft, palette, paths, schem};
 use eframe::egui::{self, Color32, RichText};
 use mc_exporter::preview::{self, Camera, PreviewMesh};
 use mc_exporter::registry::Registry;
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex};
@@ -105,6 +106,9 @@ struct App {
     has_jar: bool,
     job: Option<Receiver<Message>>,
     steps: Vec<Step>,
+    /// Octets reçus au début du travail, puis relevés des dernières secondes.
+    base: u64,
+    flow: VecDeque<(Instant, u64)>,
     error: Option<String>,
     saved: Option<String>,
 }
@@ -140,6 +144,8 @@ pub fn run(zone: Vec<[f64; 2]>) -> eframe::Result {
                 has_jar: minecraft::find_jar().is_some(),
                 job: None,
                 steps: Vec::new(),
+                base: 0,
+                flow: VecDeque::new(),
                 error: None,
                 saved: None,
             };
@@ -164,6 +170,8 @@ impl App {
         let ctx = ctx.clone();
         self.job = Some(rx);
         self.steps.clear();
+        self.base = ign::traffic().0;
+        self.flow.clear();
         self.advance(step.into(), String::new());
         self.error = None;
         std::thread::spawn(move || {
@@ -209,6 +217,23 @@ impl App {
                 ui.indent("detail", |ui| ui.label(&s.detail));
             }
         }
+    }
+
+    /// Volume reçu et débit, tant qu'un téléchargement est en cours.
+    fn network(&mut self, ui: &mut egui::Ui) {
+        let (received, active) = ign::traffic();
+        let now = Instant::now();
+        self.flow.push_back((now, received));
+        while self.flow.len() > 2 && now - self.flow[1].0 > Duration::from_secs(4) {
+            self.flow.pop_front();
+        }
+        if active == 0 {
+            return;
+        }
+        let (start, before) = self.flow[0];
+        let speed = (received - before) as f64 / (now - start).as_secs_f64().max(1.) / 1e6;
+        let speed = if speed < 0.005 { "en attente du serveur".into() } else { format!("{speed:.2} Mo/s") };
+        ui.weak(format!("Réseau : {:.1} Mo reçus, {speed}", (received - self.base) as f64 / 1e6));
     }
 
     fn poll(&mut self) {
@@ -337,6 +362,7 @@ impl App {
         }
         if self.job.is_some() {
             self.progress(ui);
+            self.network(ui);
             // Les chronomètres avancent même quand le calcul n'a rien de neuf à dire.
             ctx.request_repaint_after(Duration::from_millis(200));
         } else if self.error.is_some() {

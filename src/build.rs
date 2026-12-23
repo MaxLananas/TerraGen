@@ -2,14 +2,14 @@
 
 use crate::Result;
 use crate::ground::{self, Site};
-use crate::house::{Plot, Town};
+use crate::house::{self, Plot, Town};
 use crate::ign::{self, Bounds, Footprint};
 use crate::palette::{self, Catalog};
-use crate::photo::Album;
-use crate::progress::{Report, Waiting};
-use crate::projection::{from_geo, to_geo};
 /// Parallélisation des boucles indépendantes (projection, échantillonnage LiDAR).
 use crate::par;
+use crate::photo::{self, Album};
+use crate::progress::{Report, Waiting};
+use crate::projection::{from_geo, to_geo};
 use crate::trees::{self, Decor};
 
 /// Le format `.schem` écrit largeur et longueur sur 16 bits.
@@ -179,17 +179,27 @@ pub fn build(zone: &[[f64; 2]], y_offset: i32, catalog: Option<&Catalog>, report
 
     let (lon, lat) = (range(zone, 0), range(zone, 1));
     let wfs = Bounds { lon0: lon.0, lat0: lat.0, lon1: lon.1, lat1: lat.1 };
-    let wait = Waiting::new(report, "Téléchargement des bâtiments", &["cadastre", "BD TOPO"]);
-    let (cadastre, bdtopo) = std::thread::scope(|s| {
+    let wait = Waiting::new(report, "Téléchargement des bâtiments", &["cadastre", "BD TOPO", "monuments"]);
+    let (cadastre, bdtopo, places) = std::thread::scope(|s| {
         let layer = "CADASTRALPARCELS.PARCELLAIRE_EXPRESS:batiment";
         let a = s.spawn(|| wait.track("cadastre", || ign::buildings(layer, wfs)));
         let b = s.spawn(|| wait.track("BD TOPO", || ign::buildings("BDTOPO_V3:batiment", wfs)));
-        (a.join().unwrap(), b.join().unwrap())
+        let places = "BDTOPO_V3:zone_d_activite_ou_d_interet";
+        let c = s.spawn(|| wait.track("monuments", || ign::buildings(places, wfs)));
+        (a.join().unwrap(), b.join().unwrap(), c.join().unwrap())
     });
     let shape = |f: &Footprint| -> Result<Shape> {
         let rings = project(&f.rings)?;
         Ok(Shape { cells: fill(&rings), rings })
     };
+
+    // La fiche d'un opéra ou d'un hôtel de ville dit seulement « commercial » ; c'est cette couche qui le nomme.
+    let named = places.is_ok();
+    let mut landmark: std::collections::HashSet<[i32; 2]> = std::collections::HashSet::new();
+    for f in places.unwrap_or_default().iter().filter(|f| house::is_landmark(f.props["nature"].as_str().unwrap_or("")))
+    {
+        landmark.extend(shape(f)?.cells);
+    }
 
     // Un bâtiment est retenu s'il est majoritairement dans la sélection.
     let inside: std::collections::HashSet<[i32; 2]> = fill(&selection).into_iter().collect();
@@ -222,10 +232,12 @@ pub fn build(zone: &[[f64; 2]], y_offset: i32, catalog: Option<&Catalog>, report
     let (lon, lat) = (range(&geo, 0), range(&geo, 1));
     const MARGIN: f64 = 3e-5;
     let bounds = Bounds { lon0: lon.0 - MARGIN, lat0: lat.0 - MARGIN, lon1: lon.1 + MARGIN, lat1: lat.1 + MARGIN };
+    // Les photos de rue se recalent sur les toits alentour : autant tout demander en une fois.
+    let margin = if catalog.is_some() { photo::AROUND_ZONE + 5. } else { 0. };
     let wait = Waiting::new(report, "Téléchargement du relief LiDAR", &["sol", "toits et arbres"]);
     let (mnt, mns) = std::thread::scope(|s| {
-        let a = s.spawn(|| wait.track("sol", || ign::lidar("MNT", bounds)));
-        let b = s.spawn(|| wait.track("toits et arbres", || ign::lidar("MNS", bounds)));
+        let a = s.spawn(|| wait.track("sol", || ign::lidar("MNT", bounds, margin)));
+        let b = s.spawn(|| wait.track("toits et arbres", || ign::lidar("MNS", bounds, margin)));
         (a.join().unwrap(), b.join().unwrap())
     });
     let (mnt, mns) = (mnt?, mns?);
@@ -377,10 +389,20 @@ pub fn build(zone: &[[f64; 2]], y_offset: i32, catalog: Option<&Catalog>, report
         let card = |v: &std::collections::HashMap<usize, usize>| {
             v.iter().max_by_key(|(k, n)| (**n, **k)).map(|(&k, _)| &bdtopo[k].props)
         };
+        if !named {
+            paint.warnings.push(
+                "Lieux nommés de l'IGN indisponibles : un monument peut recevoir des fenêtres d'immeuble.".into(),
+            );
+        }
+        // Un petit local dans le périmètre d'un musée reste un immeuble ordinaire.
+        let famous = |k: usize| {
+            let cells = &shapes[k].cells;
+            cells.len() >= 400 && 10 * cells.iter().filter(|c| landmark.contains(*c)).count() > 6 * cells.len()
+        };
         let plots: Vec<Plot> = plans
             .iter()
             .zip(&votes)
-            .map(|(p, v)| Plot { rings: &shapes[p.3].rings, gutter: p.0.gutter, props: card(v) })
+            .map(|(p, v)| Plot { rings: &shapes[p.3].rings, gutter: p.0.gutter, props: card(v), landmark: famous(p.3) })
             .collect();
         let photo = paint.photo.take().ok_or("photo aérienne absente")?;
         let color = |i: usize| photo.sample(geo[i][0], geo[i][1]).map(palette::from_srgb);
@@ -389,7 +411,8 @@ pub fn build(zone: &[[f64; 2]], y_offset: i32, catalog: Option<&Catalog>, report
             let Some([x, z]) = from_geo(p[0], p[1]) else { return false };
             around([x.floor() as i32, z.floor() as i32], 22).filter_map(|c| grid.index(c)).any(|i| own[i] != NONE)
         };
-        let album = Album::open(bounds, &useful, &|k, n| {
+        report("Photos de rue", "recherche des photos");
+        let album = Album::open(bounds, [&mns, &mnt], &useful, &|k, n| {
             report("Photos de rue", &format!("{k} sur {n}, recalées sur la ligne de toits du LiDAR"));
         });
         // Sans photos, on construit quand même ; mais on le dit.
