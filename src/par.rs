@@ -1,4 +1,4 @@
-//! Parallélisation des boucles indépendantes, sans dépendance externe à la bibliothèque standard.
+//! Parallélisation des boucles indépendantes, sans rien d'autre que la bibliothèque standard.
 //!
 //! `map` calcule `f(i)` pour chaque `i` de `0..n` sur tous les cœurs disponibles
 //! et rend un `Vec` **dans le même ordre** que `(0..n).map(f).collect()`.
