@@ -1268,4 +1268,119 @@ mod tests {
         }
         assert_eq!(median(vec![]), 0.);
     }
+
+    #[test]
+    fn sonde_horizon() {
+        if cfg!(debug_assertions) {
+            return;
+        }
+        use std::io::Write as _;
+        let mut text = String::new();
+        for (name, lon, lat) in
+            [("Sacré-Cœur", 2.3431, 48.8861), ("Montmartre", 2.3395, 48.8868), ("Lille", 3.0614, 50.6390), ("Marseille", 5.3673, 43.2958)]
+        {
+            let b = Bounds { lon0: lon - 0.0036, lat0: lat - 0.0026, lon1: lon + 0.0036, lat1: lat + 0.0026 };
+            let frame = Frame { lon, lat, kx: Frame::KY * lat.to_radians().cos() };
+            let (mns, mnt) = (ign::lidar("MNS", b).unwrap(), ign::lidar("MNT", b).unwrap());
+            let (top, soil) = (Relief::new(&mns, &frame, b), Relief::new(&mnt, &frame, b));
+            let t = std::time::Instant::now();
+            let before = Before::new(&top, &soil);
+            let a = t.elapsed();
+            let after = Horizon::new(&top, &soil);
+            text += &format!("{name} : préparation {:.1} -> {:.1} ms", a.as_secs_f64() * 1e3, (t.elapsed() - a).as_secs_f64() * 1e3);
+            let spot = |k: usize| {
+                let r = |i: i64| crate::ground::hash((k / 25) as i64, i, 5) - 0.5;
+                [260. * r(1) + (k % 5) as f64 * 2. - 4., 260. * r(2) + (k / 5 % 5) as f64 * 2. - 4.]
+            };
+            for _ in 0..3 {
+                let t = std::time::Instant::now();
+                let x: Vec<_> = (0..2500).map(|k| before.roofs(spot(k))).collect();
+                let a = t.elapsed().as_secs_f64();
+                let t = std::time::Instant::now();
+                let y: Vec<_> = (0..2500).map(|k| after.roofs(spot(k))).collect();
+                let c = t.elapsed().as_secs_f64();
+                assert!(x == y, "{name}");
+                text += &format!(" ; {:.0} -> {:.0} µs ({:.2}×)", a / 2500. * 1e6, c / 2500. * 1e6, a / c);
+            }
+            text += "%0A";
+        }
+        let _ = std::io::stdout().write_all(format!("\n::notice::{text}\n").as_bytes());
+    }
+
+
+
+    /// Ce que l'appareil voit autour de lui, d'après le LiDAR.
+    struct Before<'a> {
+        surface: &'a Relief,
+        soil: &'a Relief,
+        /// Plus haut point de chaque bloc et de ses huit voisins, avec une rangée de marge tout autour.
+        tops: Vec<f32>,
+        wide: usize,
+        /// Sinus et cosinus de chaque direction.
+        ways: Vec<(f64, f64)>,
+    }
+
+    impl<'a> Before<'a> {
+        fn new(surface: &'a Relief, soil: &'a Relief) -> Self {
+            let (wide, long) = (surface.w.div_ceil(BLOCK) + 2, surface.h.div_ceil(BLOCK) + 2);
+            let mut own = vec![f32::MIN; wide * long];
+            for (k, &v) in surface.data.iter().enumerate() {
+                let top = &mut own[(k / surface.w / BLOCK + 1) * wide + k % surface.w / BLOCK + 1];
+                // `max` ignore les cases sans donnée.
+                *top = top.max(v);
+            }
+            let near = |k: usize| {
+                let (i, j) = (k % wide, k / wide);
+                let rows = j.saturating_sub(1)..(j + 2).min(long);
+                rows.flat_map(|y| (i.saturating_sub(1)..(i + 2).min(wide)).map(move |x| y * wide + x))
+                    .fold(f32::MIN, |m, n| m.max(own[n]))
+            };
+            let tops = (0..wide * long).map(near).collect();
+            let ways = (0..AROUND).map(|k| (k as f64 / AROUND as f64 * TAU).sin_cos()).collect();
+            Before { surface, soil, tops, wide, ways }
+        }
+
+        /// Aucun relief lu à moins d'un bloc de ce point n'est plus haut que cela.
+        fn top(&self, x: f64, y: f64) -> Option<f64> {
+            let cell = |v: f64, from: f64| ((v - from) / STEP / BLOCK as f64).floor() + 1.;
+            let (i, j) = (cell(x, self.surface.x0), cell(y, self.surface.y0));
+            if i < 0. || j < 0. || i >= self.wide as f64 {
+                return None;
+            }
+            self.tops.get(j as usize * self.wide + i as usize).map(|&v| v as f64).filter(|v| *v > f32::MIN as f64)
+        }
+
+        /// Hauteur de la ligne de toits dans chaque direction, en degrés, vue du sol en `p`.
+        fn roofs(&self, p: [f64; 2]) -> Option<Vec<f64>> {
+            const LAST: usize = (REACH / STEP) as usize;
+            let eye = self.soil.at(p[0], p[1])? + EYE;
+            let above = self.surface.top - eye;
+            let toward = |&(sin, cos): &(f64, f64)| {
+                let mut slope = -0.1f64;
+                for from in (4..LAST).step_by(BLOCK) {
+                    let (near, to) = (from as f64 * STEP, (from + BLOCK).min(LAST));
+                    // Plus loin, même le point le plus haut du secteur ne dépasserait plus : inutile de continuer.
+                    if above / if above > 0. { near } else { REACH } <= slope {
+                        break;
+                    }
+                    // Le tronçon tient dans un bloc et ses voisins : si leur sommet ne dépasse pas, aucun point non plus.
+                    let mid = (from as f64 + (BLOCK - 1) as f64 / 2.) * STEP;
+                    let Some(top) = self.top(p[0] + sin * mid, p[1] + cos * mid) else { continue };
+                    let rise = top - eye;
+                    if rise / if rise > 0. { near } else { (to - 1) as f64 * STEP } <= slope {
+                        continue;
+                    }
+                    for s in from..to {
+                        let r = s as f64 * STEP;
+                        if let Some(h) = self.surface.at(p[0] + sin * r, p[1] + cos * r) {
+                            slope = slope.max((h - eye) / r);
+                        }
+                    }
+                }
+                slope.atan().to_degrees().clamp(-5., 80.)
+            };
+            Some(self.ways.iter().map(toward).collect())
+        }
+    }
+
 }

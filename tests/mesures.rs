@@ -89,6 +89,7 @@ fn cancels(zone: &[[f64; 2]], reg: &Registry) -> String {
 }
 
 #[test]
+#[ignore = "plusieurs minutes, et des centaines de photos à télécharger"]
 fn zones_de_reference() {
     if minecraft::find_jar().is_none() {
         minecraft::download_jar().unwrap();
