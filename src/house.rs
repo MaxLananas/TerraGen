@@ -4,7 +4,7 @@
 
 use crate::build::{Column, Rings};
 use crate::ground::hash;
-use crate::par;
+use crate::{job, par};
 use crate::palette::{self, Block, Catalog, Lab};
 use crate::photo::{Album, Reading, Wall};
 use crate::projection::to_geo;
