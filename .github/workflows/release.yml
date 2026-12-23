@@ -1,8 +1,12 @@
 # Exécutables Windows et Linux, entièrement optimisés.
-# Attachés à la release quand on en publie une ; lançable aussi à la main.
+# Attachés à la release quand on en publie une ; lançable à la main, et refaits quand le code change
+# sur une branche de travail, pour les télécharger et les essayer (artefacts de l'exécution).
 name: release
 
 on:
+  push:
+    branches: ['arena/**']
+    paths: ['src/**', 'crates/**', 'Cargo.toml', 'Cargo.lock', '.github/workflows/release.yml']
   release:
     types: [published]
   workflow_dispatch:
