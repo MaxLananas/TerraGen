@@ -1,15 +1,19 @@
 //! Façades lues sur les photos de rue libres de Panoramax : les vues à 360° sont recalées en comparant leur
 //! ligne de toits à celle du LiDAR, puis redressées sur chaque mur.
 
-use crate::{Result, par};
 use crate::ign::{self, Bounds, Raster};
+use crate::job::{CancelOnDrop, Outcome, Token};
+use crate::net::{self, Kind};
 use crate::palette::{Lab, from_srgb};
+use crate::{Result, job, par, trace};
 use image::RgbImage;
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::f64::consts::{PI, TAU};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::thread::JoinHandle;
+use std::time::Duration;
 
 /// Pixels par bloc d'une façade redressée.
 const PX: usize = 8;
@@ -89,6 +93,11 @@ pub struct Album {
     shots: Vec<Shot>,
     /// Dernières vues ouvertes, la plus récente à la fin.
     opened: Mutex<Vec<(usize, Arc<RgbImage>)>>,
+    /// Une vue demandée par deux murs à la fois n'est ouverte qu'une fois.
+    opening: Vec<Mutex<()>>,
+    found: Stats,
+    /// Vues redressées, vues retenues, façades sans lecture.
+    seen: Mutex<(HashSet<usize>, HashSet<usize>, usize)>,
 }
 
 /// Mur à lire : ses deux bouts vus au sol, et ses limites en hauteur.
@@ -136,38 +145,90 @@ fn is_leaf(p: [f64; 3]) -> bool {
 }
 
 fn median(mut v: Vec<f64>) -> f64 {
-    v.sort_by(f64::total_cmp);
-    v.get(v.len() / 2).copied().unwrap_or(0.)
+    if v.is_empty() {
+        return 0.;
+    }
+    let half = v.len() / 2;
+    *v.select_nth_unstable_by(half, f64::total_cmp).1
+}
+
+/// Médiane des plus clairs, une fois écartés les `skip` pour cent les plus sombres ; à égalité, dans l'ordre reçu.
+fn middle_of_light(v: &mut [(Lab, usize)], skip: usize) -> Lab {
+    let cut = v.len() * skip / 100;
+    if cut < v.len() {
+        v.select_nth_unstable_by(cut, |a, b| a.0[0].total_cmp(&b.0[0]).then(a.1.cmp(&b.1)));
+    }
+    std::array::from_fn(|k| median(v[cut..].iter().map(|c| c.0[k]).collect()))
 }
 
 fn middle(v: &[Lab]) -> Lab {
     std::array::from_fn(|k| median(v.iter().map(|c| c[k]).collect()))
 }
 
-/// Vues à 360° de l'emprise ; coupée en quatre si le serveur n'a pas tout donné.
-fn search(b: Bounds, depth: usize, out: &mut HashMap<String, Value>) -> Result<()> {
+/// Ce qui sert d'une photo trouvée.
+struct Candidate {
+    place: [f64; 2],
+    heading: Option<f64>,
+    day: String,
+    url: Option<String>,
+}
+
+impl Candidate {
+    /// Vues à 360° seulement, avec leur identifiant.
+    fn read(f: &Value) -> Option<(String, Candidate)> {
+        let p = &f["properties"];
+        if p["pers:interior_orientation"]["field_of_view"].as_f64() != Some(360.) {
+            return None;
+        }
+        let c = &f["geometry"]["coordinates"];
+        let candidate = Candidate {
+            place: [c[0].as_f64().unwrap_or(0.), c[1].as_f64().unwrap_or(0.)],
+            heading: p["view:azimuth"].as_f64(),
+            day: p["datetime"].as_str().and_then(|d| d.get(..10)).unwrap_or("").to_string(),
+            url: f["assets"]["sd"]["href"].as_str().map(str::to_string),
+        };
+        Some((f["id"].as_str().unwrap_or("").to_string(), candidate))
+    }
+}
+
+/// Vues à 360° de l'emprise, coupée en quatre là où le serveur n'a pas tout donné.
+fn search(b: Bounds) -> Result<Found> {
     const PAGE: usize = 500;
-    let url = format!(
-        "https://api.panoramax.xyz/api/search?bbox={:.6},{:.6},{:.6},{:.6}&limit={PAGE}",
-        b.lon0, b.lat0, b.lon1, b.lat1
-    );
-    let json: Value = serde_json::from_slice(&ign::fetch(&url)?)?;
-    let found = json["features"].as_array().ok_or("réponse Panoramax illisible")?;
-    if found.len() >= PAGE && depth < 9 {
-        let (lon, lat) = ((b.lon0 + b.lon1) / 2., (b.lat0 + b.lat1) / 2.);
-        for (lon0, lon1) in [(b.lon0, lon), (lon, b.lon1)] {
-            for (lat0, lat1) in [(b.lat0, lat), (lat, b.lat1)] {
-                search(Bounds { lon0, lat0, lon1, lat1 }, depth + 1, out)?;
+    let mut out = HashMap::new();
+    let mut areas = vec![b];
+    for depth in 0.. {
+        // Par niveau : les quarts se demandent ensemble, au rythme que `net` accorde au serveur.
+        let pages = par::each_on(4, areas.len(), &|k| -> Result<(usize, Vec<(String, Candidate)>)> {
+            let b = areas[k];
+            let url = format!(
+                "https://api.panoramax.xyz/api/search?bbox={:.6},{:.6},{:.6},{:.6}&limit={PAGE}",
+                b.lon0, b.lat0, b.lon1, b.lat1
+            );
+            let mut json: Value = serde_json::from_slice(&net::fetch(&url, Kind::Json)?)?;
+            // Réduite aussitôt : la fiche complète de chaque photo pèse des dizaines de kilo-octets.
+            match json["features"].take() {
+                Value::Array(found) => Ok((found.len(), found.iter().filter_map(Candidate::read).collect())),
+                _ => Err("réponse Panoramax illisible".into()),
             }
+        });
+        let mut next = Vec::new();
+        for (b, found) in areas.iter().zip(pages) {
+            let (count, found) = found?;
+            if count >= PAGE && depth < 9 {
+                let (lon, lat) = ((b.lon0 + b.lon1) / 2., (b.lat0 + b.lat1) / 2.);
+                for (lon0, lon1) in [(b.lon0, lon), (lon, b.lon1)] {
+                    next.extend([(b.lat0, lat), (lat, b.lat1)].map(|(lat0, lat1)| Bounds { lon0, lat0, lon1, lat1 }));
+                }
+                continue;
+            }
+            out.extend(found);
         }
-        return Ok(());
-    }
-    for f in found {
-        if f["properties"]["pers:interior_orientation"]["field_of_view"].as_f64() == Some(360.) {
-            out.insert(f["id"].as_str().unwrap_or("").to_string(), f.clone());
+        if next.is_empty() {
+            break;
         }
+        areas = next;
     }
-    Ok(())
+    Ok(out)
 }
 
 /// Hauteur de la ligne de toits dans chaque direction de la photo, en degrés.
@@ -188,130 +249,396 @@ fn skyline(image: &RgbImage) -> Vec<f64> {
     (0..AROUND).map(|c| (90. - row(c) as f64 / 2.).clamp(-5., 80.)).collect()
 }
 
-/// Cap et position qui font coïncider les toits de la photo et ceux du LiDAR.
-fn align(seen: &[f64], at: [f64; 2], heading: f64, surface: &Relief, soil: &Relief) -> Option<([f64; 2], f64, f64)> {
-    let model = |p: [f64; 2]| -> Option<Vec<f64>> {
-        let eye = soil.at(p[0], p[1])? + EYE;
-        let toward = |k: usize| {
-            let (sin, cos) = (k as f64 / AROUND as f64 * TAU).sin_cos();
-            let above = surface.top - eye;
-            let mut slope = -0.1f64;
-            for s in 4..(REACH / STEP) as usize {
-                let r = s as f64 * STEP;
-                // Plus loin, même le point le plus haut du secteur ne dépasserait plus : inutile de continuer.
-                if above / if above > 0. { r } else { REACH } <= slope {
-                    break;
-                }
-                if let Some(h) = surface.at(p[0] + sin * r, p[1] + cos * r) {
-                    slope = slope.max((h - eye) / r);
-                }
+/// Points lus d'affilée le long d'une direction. Ils tiennent à `AROUND_MID` cases du milieu du tronçon.
+const BLOCK: usize = 8;
+const AROUND_MID: usize = BLOCK / 2;
+
+/// Ce que l'appareil voit autour de lui, d'après le LiDAR.
+struct Horizon<'a> {
+    surface: &'a Relief,
+    soil: &'a Relief,
+    /// Plus haut point à `AROUND_MID` cases de chaque case, avec cette même marge tout autour.
+    tops: Vec<f32>,
+    wide: usize,
+    /// Sinus et cosinus de chaque direction.
+    ways: Vec<(f64, f64)>,
+}
+
+impl<'a> Horizon<'a> {
+    fn new(surface: &'a Relief, soil: &'a Relief) -> Self {
+        let span = 2 * AROUND_MID;
+        let (wide, long) = (surface.w + span, surface.h + span);
+        // En ligne puis en colonne ; `max` ignore les cases sans donnée.
+        let mut rows = vec![f32::MIN; wide * surface.h];
+        for (row, data) in rows.chunks_exact_mut(wide).zip(surface.data.chunks_exact(surface.w.max(1))) {
+            for shift in 0..=span {
+                row[shift..].iter_mut().zip(data).for_each(|(top, &v)| *top = top.max(v));
             }
-            slope.atan().to_degrees().clamp(-5., 80.)
-        };
-        Some((0..AROUND).map(toward).collect())
-    };
-    let mut best: Option<([f64; 2], f64, f64)> = None;
-    for k in 0..25 {
-        let shift = [(k % 5 - 2) as f64 * 2., (k / 5 - 2) as f64 * 2.];
-        let p = [at[0] + shift[0], at[1] + shift[1]];
-        let Some(roofs) = model(p) else { continue };
-        for turn in -60..=60 {
-            let start = ((heading + turn as f64) * 2.).round() as i64;
-            let gap = |c: usize| {
-                let k = (c as i64 - AROUND as i64 / 2 + start).rem_euclid(AROUND as i64) as usize;
-                (roofs[k] - seen[c]).abs().min(12.)
-            };
-            let penalty = 0.05 * shift[0].hypot(shift[1]);
-            let (mut sum, mut error) = (0., f64::MAX);
-            for c in 0..AROUND {
-                sum += gap(c);
-                // Les écarts ne font que s'ajouter : on abandonne dès que ce cap ne peut plus gagner.
-                if c % 32 == 31 || c == AROUND - 1 {
-                    error = sum / AROUND as f64 + penalty;
-                    if best.is_some_and(|b| error >= b.2) {
-                        break;
+        }
+        let mut tops = vec![f32::MIN; wide * long];
+        for (j, top) in tops.chunks_exact_mut(wide).enumerate() {
+            for y in j.saturating_sub(span)..(j + 1).min(surface.h) {
+                top.iter_mut().zip(&rows[y * wide..]).for_each(|(top, &v)| *top = top.max(v));
+            }
+        }
+        let ways = (0..AROUND).map(|k| (k as f64 / AROUND as f64 * TAU).sin_cos()).collect();
+        Horizon { surface, soil, tops, wide, ways }
+    }
+
+    /// Aucun relief lu dans un tronçon centré sur ce point n'est plus haut que cela.
+    fn top(&self, x: f64, y: f64) -> Option<f64> {
+        let cell = |v: f64, from: f64| (v - from) / STEP + AROUND_MID as f64;
+        let (i, j) = (cell(x, self.surface.x0), cell(y, self.surface.y0));
+        if i < 0. || j < 0. || i as usize >= self.wide {
+            return None;
+        }
+        self.tops.get(j as usize * self.wide + i as usize).filter(|v| **v > f32::MIN).map(|&v| v as f64)
+    }
+
+    /// Hauteur de la ligne de toits dans chaque direction, en degrés, vue du sol en `p`.
+    fn roofs(&self, p: [f64; 2]) -> Option<Vec<f64>> {
+        const LAST: usize = (REACH / STEP) as usize;
+        const { assert!((LAST - 4).is_multiple_of(BLOCK)) };
+        let eye = self.soil.at(p[0], p[1])? + EYE;
+        let above = self.surface.top - eye;
+        // Tronçon du plus haut point de la direction précédente : lu d'abord, il écarte presque tous les autres.
+        // La réponse est un maximum, l'ordre des lectures n'y change rien.
+        let mut first = None;
+        let toward = |&(sin, cos): &(f64, f64)| {
+            let mut slope = -0.1f64;
+            let mut highest = first;
+            let mut read = |from: usize, slope: &mut f64| {
+                for s in from..from + BLOCK {
+                    let r = s as f64 * STEP;
+                    if let Some(h) = self.surface.at(p[0] + sin * r, p[1] + cos * r) {
+                        let rise = (h - eye) / r;
+                        if rise > *slope {
+                            *slope = rise;
+                            highest = Some(from);
+                        }
                     }
                 }
+            };
+            first.iter().for_each(|&from| read(from, &mut slope));
+            for from in (4..LAST).step_by(BLOCK) {
+                let near = from as f64 * STEP;
+                // Plus loin, même le point le plus haut du secteur ne dépasserait plus : inutile de continuer.
+                if above / if above > 0. { near } else { REACH } <= slope {
+                    break;
+                }
+                if first == Some(from) {
+                    continue;
+                }
+                // Si le plus haut point des environs du tronçon ne dépasse pas, aucun des siens non plus.
+                let mid = (from as f64 + (BLOCK - 1) as f64 / 2.) * STEP;
+                let Some(top) = self.top(p[0] + sin * mid, p[1] + cos * mid) else { continue };
+                let rise = top - eye;
+                if rise / if rise > 0. { near } else { (from + BLOCK - 1) as f64 * STEP } > slope {
+                    read(from, &mut slope);
+                }
             }
-            if best.is_none_or(|b| error < b.2) {
+            first = highest;
+            slope.atan().to_degrees().clamp(-5., 80.)
+        };
+        Some(self.ways.iter().map(toward).collect())
+    }
+}
+
+/// Cap et position qui font coïncider les toits de la photo et ceux du LiDAR, et l'écart restant.
+/// À écart égal, la première position puis le premier cap l'emportent, quel que soit l'ordre des essais.
+fn align(seen: &[f64], at: [f64; 2], heading: f64, horizon: &Horizon) -> Option<([f64; 2], f64, f64)> {
+    let shift = |k: usize| [(k % 5) as f64 * 2. - 4., (k / 5) as f64 * 2. - 4.];
+    let far = |k: usize| shift(k)[0].hypot(shift(k)[1]);
+    // Au plus près de la position et du cap annoncés d'abord : une bonne réponse tôt écarte vite les autres.
+    let mut places: Vec<usize> = (0..25).collect();
+    places.sort_by(|a, b| far(*a).total_cmp(&far(*b)));
+    let mut turns: Vec<i32> = (-60..=60).collect();
+    turns.sort_by_key(|t| t.abs());
+    let mut best: Option<([f64; 2], f64, f64)> = None;
+    let mut rank = (0, 0);
+    for k in places {
+        let p = [at[0] + shift(k)[0], at[1] + shift(k)[1]];
+        let Some(mut roofs) = horizon.roofs(p) else { continue };
+        // Deux tours à la suite : chaque cap est une simple tranche.
+        roofs.extend_from_within(..);
+        let penalty = 0.05 * far(k);
+        for &turn in &turns {
+            let start = ((heading + turn as f64) * 2.).round() as i64;
+            let from = (start - AROUND as i64 / 2).rem_euclid(AROUND as i64) as usize;
+            let model = &roofs[from..from + AROUND];
+            // Somme rapide, à un milliardième près : elle ne sert qu'à écarter les caps franchement moins bons.
+            let mut rough = [0.; 8];
+            let worse = best.is_some_and(|b| {
+                let limit = (b.2 - penalty) * AROUND as f64 + 1e-6;
+                model.chunks_exact(48).zip(seen.chunks_exact(48)).any(|(m, s)| {
+                    for (m, s) in m.chunks_exact(8).zip(s.chunks_exact(8)) {
+                        (0..8).for_each(|i| rough[i] += (m[i] - s[i]).abs().min(12.));
+                    }
+                    rough.iter().sum::<f64>() > limit
+                })
+            });
+            if worse {
+                continue;
+            }
+            let sum = model.iter().zip(seen).fold(0., |sum, (m, s)| sum + (m - s).abs().min(12.));
+            let error = sum / AROUND as f64 + penalty;
+            if best.is_none_or(|b| error < b.2 || (error == b.2 && (k, turn) < rank)) {
                 best = Some((p, start as f64 / 2., error));
+                rank = (k, turn);
             }
         }
     }
     best
 }
 
-impl Album {
-    /// Télécharge et recale les photos ; `None` s'il n'y en a pas dans le secteur.
-    /// Seules comptent celles que `useful` accepte, d'après leur position.
-    pub fn open(
-        zone: Bounds,
-        useful: &dyn Fn([f64; 2]) -> bool,
-        progress: &(dyn Fn(usize, usize) + Sync),
-    ) -> Result<Option<Self>> {
+/// Parcours des photos, du catalogue aux façades. Un échec n'est jamais compté comme un recalage.
+#[derive(Clone, Default, Debug)]
+pub struct Stats {
+    pub discovered: usize,
+    pub eligible: usize,
+    pub downloaded: usize,
+    pub decoded: usize,
+    pub aligned: usize,
+    pub accepted: usize,
+    /// Redressées pour au moins un mur, puis retenues pour l'un d'eux.
+    pub selected: usize,
+    pub used: usize,
+    /// Façades sans lecture possible.
+    pub unread: usize,
+    pub missed: BTreeMap<&'static str, usize>,
+}
+
+impl std::fmt::Display for Stats {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(
+            f,
+            "{} photos trouvées, {} à portée, {} téléchargées, {} ouvertes, {} comparées aux toits, {} recalées, \
+             {} regardées, {} utiles ; {} façades sans lecture",
+            self.discovered,
+            self.eligible,
+            self.downloaded,
+            self.decoded,
+            self.aligned,
+            self.accepted,
+            self.selected,
+            self.used,
+            self.unread
+        )?;
+        self.missed.iter().try_for_each(|(why, n)| write!(f, " ; {n} {why}"))
+    }
+}
+
+/// Avancement : photos traitées, photos à traiter, dont recalées, dont perdues.
+pub type Tally<'a> = &'a (dyn Fn(usize, usize, usize, usize) + Sync);
+
+const LOST: &str = "non téléchargées";
+
+fn locked<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Photo lue mais pas encore recalée.
+struct Sight {
+    file: Vec<u8>,
+    roofs: Vec<f64>,
+    place: [f64; 2],
+    heading: f64,
+}
+
+type Found = HashMap<String, Candidate>;
+type Task<T> = JoinHandle<Outcome<T>>;
+
+fn apart<T: Send + 'static>(token: Token, work: impl FnOnce() -> Result<T> + Send + 'static) -> Task<T> {
+    std::thread::spawn(move || job::run(token, work))
+}
+
+fn collect<T>(task: Task<T>) -> Result<T> {
+    match task.join() {
+        Ok(Outcome::Completed(value)) => Ok(value),
+        Ok(Outcome::Failed(e)) => Err(e.into()),
+        _ => {
+            job::check();
+            Err("interrompu".into())
+        }
+    }
+}
+
+/// Recherche des photos et relief de leurs abords, lancés avant même que les bâtiments soient placés.
+/// Tout s'arrête si on l'abandonne.
+pub struct Early {
+    frame: Frame,
+    wide: Bounds,
+    /// Photos du secteur ; s'il y en a, le relief qui servira à les recaler : dessus de tout, puis sol.
+    found: Task<(Found, Option<Task<[Raster; 2]>>)>,
+    stop: CancelOnDrop,
+}
+
+impl Early {
+    pub fn start(zone: Bounds) -> Early {
         let lat = (zone.lat0 + zone.lat1) / 2.;
         let frame = Frame { lon: (zone.lon0 + zone.lon1) / 2., lat, kx: 111_320. * lat.to_radians().cos() };
         let grow = |m: f64| {
             let (dx, dy) = (m / frame.kx, m / Frame::KY);
             Bounds { lon0: zone.lon0 - dx, lat0: zone.lat0 - dy, lon1: zone.lon1 + dx, lat1: zone.lat1 + dy }
         };
-        let mut found = HashMap::new();
-        search(grow(20.), 0, &mut found)?;
+        let (near, wide) = (grow(20.), grow(REACH + 25.));
+        let stop = CancelOnDrop(Token::child());
+        let token = stop.0.clone();
+        let found = apart(stop.0.clone(), move || {
+            let found = trace::time("photos : recherche", || search(near))?;
+            let lidar = move || -> Result<[Raster; 2]> {
+                trace::time("photos : LiDAR élargi", || {
+                    std::thread::scope(|s| {
+                        let a = par::spawn(s, || ign::lidar("MNS", wide).map_err(|e| e.to_string()));
+                        let b = par::spawn(s, || ign::lidar("MNT", wide).map_err(|e| e.to_string()));
+                        let (a, b) = (par::join(a), par::join(b));
+                        Ok([a?, b?])
+                    })
+                })
+            };
+            let relief = (!found.is_empty()).then(|| apart(token, lidar));
+            Ok((found, relief))
+        });
+        Early { frame, wide, found, stop }
+    }
+}
+
+impl Album {
+    /// Télécharge et recale les photos ; `None` s'il n'y en a pas dans le secteur.
+    /// Seules comptent celles que `useful` accepte, d'après leur position.
+    pub fn open(early: Early, useful: &dyn Fn([f64; 2]) -> bool, progress: Tally) -> Result<Option<Self>> {
+        let Early { frame, wide, found, stop: _stop } = early;
+        let (found, relief) = collect(found)?;
         // Une photo tous les quelques mètres suffit, mais on garde plusieurs passages : pluie, nuit, arbres.
         let mut ids: Vec<&String> = found.keys().collect();
         ids.sort();
-        let mut kept: HashMap<(i64, i64, &str), &Value> = HashMap::new();
+        let mut kept: HashMap<(i64, i64, &str), &Candidate> = HashMap::new();
         for f in ids.iter().map(|id| &found[*id]) {
-            let c = &f["geometry"]["coordinates"];
-            let place = [c[0].as_f64().unwrap_or(0.), c[1].as_f64().unwrap_or(0.)];
-            if !useful(place) {
+            // Sans position, elle est au large de l'Afrique : jamais utile.
+            if !useful(f.place) {
                 continue;
             }
-            let p = frame.flat(place);
-            let day = f["properties"]["datetime"].as_str().and_then(|d| d.get(..10)).unwrap_or("");
-            kept.entry(((p[0] / 3.).floor() as i64, (p[1] / 3.).floor() as i64, day)).or_insert(f);
+            let p = frame.flat(f.place);
+            kept.entry(((p[0] / 3.).floor() as i64, (p[1] / 3.).floor() as i64, f.day.as_str())).or_insert(f);
         }
         let mut list: Vec<_> = kept.into_iter().collect();
         list.sort_by_key(|(k, _)| *k);
-        if list.is_empty() {
-            return Ok(None);
-        }
-        let wide = grow(REACH + 25.);
-        let (mns, mnt) = std::thread::scope(|s| {
-            let a = s.spawn(|| ign::lidar("MNS", wide).map_err(|e| e.to_string()));
-            let b = s.spawn(|| ign::lidar("MNT", wide).map_err(|e| e.to_string()));
-            (a.join().unwrap(), b.join().unwrap())
-        });
-        let (surface, soil) = (Relief::new(&mns?, &frame, wide), Relief::new(&mnt?, &frame, wide));
+        let Some(relief) = relief.filter(|_| !list.is_empty()) else { return Ok(None) };
 
-        let load = |f: &Value| -> Option<Shot> {
-            let raw = ign::fetch(f["assets"]["sd"]["href"].as_str()?).ok()?;
-            let image = image::load_from_memory(&raw).ok()?.to_rgb8();
-            let c = &f["geometry"]["coordinates"];
-            let at = frame.flat([c[0].as_f64()?, c[1].as_f64()?]);
-            let heading = f["properties"]["view:azimuth"].as_f64()?;
-            let (at, yaw, error) = align(&skyline(&image), at, heading, &surface, &soil)?;
-            let eye = soil.at(at[0], at[1])? + EYE;
-            Some(Shot { file: raw, at, eye, yaw: yaw.to_radians(), error })
+        let land: OnceLock<std::result::Result<[Relief; 2], String>> = OnceLock::new();
+        let horizon: OnceLock<Horizon> = OnceLock::new();
+        let ready = || {
+            let [surface, soil] = land.get()?.as_ref().ok()?;
+            Some(horizon.get_or_init(|| Horizon::new(surface, soil)))
         };
-        let (next, done) = (AtomicUsize::new(0), AtomicUsize::new(0));
-        let mut shots: Vec<(usize, Shot)> = std::thread::scope(|s| {
-            let work = || {
-                let mut out = Vec::new();
-                loop {
-                    let k = next.fetch_add(1, Ordering::Relaxed);
-                    let Some((_, f)) = list.get(k) else { break };
-                    out.extend(load(f).map(|s| (k, s)));
-                    progress(done.fetch_add(1, Ordering::Relaxed) + 1, list.len());
+        let steps: [AtomicUsize; 4] = std::array::from_fn(|_| AtomicUsize::new(0));
+        let pass = |k: usize| steps[k].fetch_add(1, Ordering::Relaxed);
+        let look = |f: &Candidate| -> std::result::Result<Sight, &'static str> {
+            let heading = f.heading.ok_or("sans cap")?;
+            let url = f.url.as_deref().ok_or("sans image")?;
+            let file = trace::time("photos : lecture ou téléchargement", || net::fetch(url, Kind::Image));
+            let file = file.map_err(|_| LOST)?;
+            pass(0);
+            let image = trace::time("photos : décodage", || image::load_from_memory(&file));
+            let image = image.map_err(|_| "illisibles")?.to_rgb8();
+            pass(1);
+            let roofs = trace::time("photos : ligne de toits", || skyline(&image));
+            Ok(Sight { file, roofs, place: frame.flat(f.place), heading })
+        };
+        let settle = |s: Sight, horizon: &Horizon| -> std::result::Result<Shot, &'static str> {
+            let found = trace::time("photos : recalage", || align(&s.roofs, s.place, s.heading, horizon));
+            let (at, yaw, error) = found.ok_or("hors du LiDAR")?;
+            let eye = horizon.soil.at(at[0], at[1]).ok_or("hors du LiDAR")? + EYE;
+            pass(2);
+            if error >= 7. {
+                return Err("au recalage incertain, écartées");
+            }
+            pass(3);
+            Ok(Shot { file: s.file, at, eye, yaw: yaw.to_radians(), error })
+        };
+        // Une file par serveur : le plus lent ne retient pas les photos des autres.
+        let mut queues: BTreeMap<&str, (AtomicUsize, Vec<usize>)> = BTreeMap::new();
+        for (k, (_, f)) in list.iter().enumerate() {
+            queues.entry(net::host_of(f.url.as_deref().unwrap_or(""))).or_default().1.push(k);
+        }
+        let (done, lost) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        let tell = || {
+            let count = |n: &AtomicUsize| n.load(Ordering::Relaxed);
+            progress(count(&done), list.len(), count(&steps[3]), count(&lost));
+        };
+        let work = |(next, queue): &(AtomicUsize, Vec<usize>)| {
+            let mut out = Vec::new();
+            // Photos déjà lues, que le relief n'a pas encore permis de recaler.
+            let mut waiting: Vec<(usize, Sight)> = Vec::new();
+            let mut left = true;
+            while left || !waiting.is_empty() {
+                job::check();
+                if land.get().is_some_and(|l| l.is_err()) {
+                    break;
                 }
-                out
-            };
-            let all: Vec<_> = (0..par::threads().clamp(4, 8)).map(|_| s.spawn(work)).collect();
-            all.into_iter().flat_map(|t| t.join().unwrap()).collect()
+                if let Some(horizon) = ready() {
+                    for (k, sight) in waiting.drain(..) {
+                        job::check();
+                        out.push((k, settle(sight, horizon)));
+                        tell();
+                    }
+                } else if !left {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                let k = if left { queue.get(next.fetch_add(1, Ordering::Relaxed)) } else { None };
+                let Some(&k) = k else {
+                    left = false;
+                    continue;
+                };
+                match look(list[k].1) {
+                    Ok(sight) => waiting.push((k, sight)),
+                    Err(why) => {
+                        lost.fetch_add((why == LOST) as usize, Ordering::Relaxed);
+                        out.push((k, Err(why)));
+                    }
+                }
+                done.fetch_add(1, Ordering::Relaxed);
+                tell();
+            }
+            out
+        };
+        let mut shots: Vec<(usize, std::result::Result<Shot, &str>)> = std::thread::scope(|s| {
+            par::spawn(s, || {
+                let made = job::run(Token::child(), || {
+                    let [mns, mnt] = collect(relief)?;
+                    let grids = || [Relief::new(&mns, &frame, wide), Relief::new(&mnt, &frame, wide)];
+                    Ok(trace::time("photos : grilles", grids))
+                });
+                // Toujours renseigné, même en cas d'échec : les autres fils l'attendent.
+                let _ = land.set(match made {
+                    Outcome::Completed(grids) => Ok(grids),
+                    Outcome::Cancelled => Err("annulé".into()),
+                    Outcome::Failed(e) => Err(e),
+                });
+            });
+            // Surtout de l'attente : au moins de quoi occuper toutes les places que le serveur accorde.
+            let workers = |q| (0..par::threads().max(8)).map(move |_| q);
+            let work = &work;
+            let all: Vec<_> = queues.values().flat_map(workers).map(|q| par::spawn(s, move || work(q))).collect();
+            all.into_iter().flat_map(par::join).collect()
         });
+        job::check();
+        if let Some(Err(e)) = land.get() {
+            return Err(e.as_str().into());
+        }
         shots.sort_by_key(|s| s.0);
-        let shots: Vec<Shot> = shots.into_iter().map(|s| s.1).filter(|s| s.error < 7.).collect();
-        Ok(Some(Album { frame, shots, opened: Mutex::default() }))
+        let [downloaded, decoded, aligned, accepted] = steps.map(AtomicUsize::into_inner);
+        let (discovered, eligible) = (found.len(), list.len());
+        let mut stats = Stats { discovered, eligible, downloaded, decoded, aligned, accepted, ..Default::default() };
+        let mut kept = Vec::with_capacity(accepted);
+        for (_, shot) in shots {
+            match shot {
+                Ok(shot) => kept.push(shot),
+                Err(why) => *stats.missed.entry(why).or_default() += 1,
+            }
+        }
+        let opening = kept.iter().map(|_| Mutex::default()).collect();
+        Ok(Some(Album { frame, shots: kept, opened: Mutex::default(), opening, found: stats, seen: Mutex::default() }))
     }
 
     pub fn len(&self) -> usize {
@@ -322,22 +649,38 @@ impl Album {
         self.shots.is_empty()
     }
 
+    /// Photos qu'aucun essai n'a pu télécharger : une nouvelle génération les redemandera.
+    pub fn lost(&self) -> usize {
+        self.found.missed.get(LOST).copied().unwrap_or(0)
+    }
+
+    pub fn stats(&self) -> Stats {
+        let seen = locked(&self.seen);
+        Stats { selected: seen.0.len(), used: seen.1.len(), unread: seen.2, ..self.found.clone() }
+    }
+
     fn image(&self, k: usize) -> Option<Arc<RgbImage>> {
         const KEPT: usize = 40;
-        let find = |opened: &mut Vec<(usize, Arc<RgbImage>)>| {
+        let recent = || {
+            let mut opened = locked(&self.opened);
             let i = opened.iter().position(|o| o.0 == k)?;
-            Some(opened.remove(i))
+            let entry = opened.remove(i);
+            let image = entry.1.clone();
+            opened.push(entry);
+            Some(image)
         };
-        let known = find(&mut self.opened.lock().unwrap());
-        // Décodée hors du verrou : les autres fils continuent pendant ce temps.
-        let entry = match known {
-            Some(entry) => entry,
-            None => (k, Arc::new(image::load_from_memory(&self.shots[k].file).ok()?.to_rgb8())),
-        };
-        let image = entry.1.clone();
-        let mut opened = self.opened.lock().unwrap();
-        find(&mut opened);
-        opened.push(entry);
+        if let Some(image) = recent() {
+            return Some(image);
+        }
+        // Seuls attendent les murs qui veulent cette vue-là.
+        let _turn = locked(&self.opening[k]);
+        if let Some(image) = recent() {
+            return Some(image);
+        }
+        let open = || image::load_from_memory(&self.shots[k].file);
+        let image = Arc::new(trace::time("façades : redécodage", open).ok()?.to_rgb8());
+        let mut opened = locked(&self.opened);
+        opened.push((k, image.clone()));
         if opened.len() > KEPT {
             opened.remove(0);
         }
@@ -368,21 +711,32 @@ impl Album {
             .collect();
         near.sort_by(|a, b| a.0.total_cmp(&b.0));
         let seen = near.iter().filter(|(_, k)| !hidden(wall.front, self.frame.geo(self.shots[*k].at))).take(6);
-        let mut views: Vec<Facade> =
-            seen.filter_map(|(_, k)| Facade::new(&self.shots[*k], &*self.image(*k)?, wall, a, b)).collect();
-        views.sort_by(|a, b| a.doubt.total_cmp(&b.doubt));
+        let flatten = |k: usize| {
+            job::check();
+            let image = self.image(k)?;
+            trace::time("façades : redressement", || Facade::new(&self.shots[k], &image, wall, a, b)).map(|f| (k, f))
+        };
+        let mut views: Vec<(usize, Facade)> = seen.filter_map(|(_, k)| flatten(*k)).collect();
+        views.sort_by(|a, b| a.1.doubt.total_cmp(&b.1.doubt));
         // La plus sûre qui soit lisible ; à fiabilité voisine, celle où l'on voit le plus d'ouvertures.
         let mut best: Option<(f64, usize, Reading)> = None;
-        for (k, view) in views.iter().enumerate() {
-            let Some(reading) = view.read(wall) else { continue };
+        for (k, (_, view)) in views.iter().enumerate() {
+            let Some(reading) = trace::time("façades : lecture", || view.read(wall)) else { continue };
             let value = 0.05 * reading.holes.len().min(8) as f64 + if reading.legible { 1. } else { 0. } - view.doubt;
             if best.as_ref().is_none_or(|b| value > b.0) {
                 best = Some((value, k, reading));
             }
         }
+        let mut tally = locked(&self.seen);
+        tally.0.extend(views.iter().map(|v| v.0));
+        match &best {
+            Some(b) => _ = tally.1.insert(views[b.1].0),
+            None => tally.2 += 1,
+        }
+        drop(tally);
         // Contrôle à l'œil : `TERRAGEN_FACADES=dossier` garde chaque façade redressée et ce qui y a été lu.
         if let Some((folder, view)) =
-            std::env::var_os("TERRAGEN_FACADES").zip(views.get(best.as_ref().map_or(0, |b| b.1)))
+            std::env::var_os("TERRAGEN_FACADES").zip(views.get(best.as_ref().map_or(0, |b| b.1)).map(|v| &v.1))
         {
             let name = format!("{:.6}_{:.6}.png", wall.front[1], wall.front[0]);
             let _ = view.sketch(wall, best.as_ref().map(|b| &b.2)).save(std::path::Path::new(&folder).join(name));
@@ -408,18 +762,25 @@ impl Facade {
         let (w, h) = (wall.length * PX, ((wall.high - wall.low) as usize + ABOVE) * PX);
         let (iw, ih) = (image.width() as f64, image.height() as f64);
         let mut raw = Vec::with_capacity(w * h);
+        // Deux points par pixel et par rangée : colonne de la photo et distance ne dépendent pas de la hauteur.
+        let across: Vec<(u32, f64)> = (0..2 * w)
+            .map(|k| {
+                let t = ((k / 2) as f64 + 0.25 + 0.5 * (k % 2) as f64) / w as f64;
+                let d = [a[0] + (b[0] - a[0]) * t - shot.at[0], a[1] + (b[1] - a[1]) * t - shot.at[1]];
+                let x = ((d[0].atan2(d[1]) - shot.yaw) / TAU + 0.5).rem_euclid(1.) * iw;
+                ((x as u32).min(iw as u32 - 1), d[0].hypot(d[1]))
+            })
+            .collect();
         for r in 0..h {
             let up = wall.zero + (wall.high + ABOVE as i32) as f64 - (r as f64 + 0.5) / PX as f64 - shot.eye;
             for c in 0..w {
                 // Moyenne de quatre points par pixel.
                 let mut sum = [0.; 3];
                 for q in 0..4 {
-                    let t = (c as f64 + 0.25 + 0.5 * (q % 2) as f64) / w as f64;
-                    let d = [a[0] + (b[0] - a[0]) * t - shot.at[0], a[1] + (b[1] - a[1]) * t - shot.at[1]];
+                    let (x, far) = across[2 * c + q % 2];
                     let up = up + (0.25 - 0.5 * (q / 2) as f64) / PX as f64;
-                    let x = ((d[0].atan2(d[1]) - shot.yaw) / TAU + 0.5).rem_euclid(1.) * iw;
-                    let y = (0.5 - up.atan2(d[0].hypot(d[1])) / PI) * ih;
-                    let p = image.get_pixel((x as u32).min(iw as u32 - 1), (y as u32).min(ih as u32 - 1)).0;
+                    let y = (0.5 - up.atan2(far) / PI) * ih;
+                    let p = image.get_pixel(x, (y as u32).min(ih as u32 - 1)).0;
                     (0..3).for_each(|k| sum[k] += p[k] as f64 / 4.);
                 }
                 raw.push(sum);
@@ -441,9 +802,8 @@ impl Facade {
         let doubt = 3. * sky + 1.5 * leaf + shot.error / 12. - 0.5 * above;
         let mut pixels: Vec<Lab> = raw.iter().map(|p| from_srgb(p.map(|v| v as u8))).collect();
         // Huisseries et volets blancs, le plus clair du mur, servent de blanc : la photo est souvent sous-exposée.
-        let mut light: Vec<Lab> = pixels[ABOVE * PX * w..].to_vec();
-        light.sort_by(|a, b| a[0].total_cmp(&b[0]));
-        let white = middle(&light[light.len() * 95 / 100..]);
+        let mut light: Vec<(Lab, usize)> = pixels[ABOVE * PX * w..].iter().copied().zip(0..).collect();
+        let white = middle_of_light(&mut light, 95);
         let gain = (93. / white[0]).clamp(1., 1.3);
         // Par temps couvert l'ombre bleuit : on retire ce voile, jamais une teinte chaude.
         let veil = white[2].clamp(-4., 0.);
@@ -497,22 +857,22 @@ impl Facade {
         const CELL: usize = 4;
         let roof = ABOVE * PX;
         let mut local = vec![[0.; 3]; w.div_ceil(CELL) * h.div_ceil(CELL)];
+        let mut near = Vec::new();
         for (k, value) in local.iter_mut().enumerate() {
             let (x, y) = ((k % w.div_ceil(CELL)) * CELL, (k / w.div_ceil(CELL)) * CELL);
             let y = y.max(roof);
-            let mut near = Vec::new();
+            near.clear();
             for r in (y.saturating_sub(14).max(roof)..(y + 15).min(h)).step_by(2) {
                 for c in (x.saturating_sub(14)..(x + 15).min(w)).step_by(2) {
                     if !self.leaf[r * w + c] {
-                        near.push(self.at(c, r));
+                        near.push((self.at(c, r), near.len()));
                     }
                 }
             }
             if near.is_empty() {
-                near.push(self.at(x, y));
+                near.push((self.at(x, y), 0));
             }
-            near.sort_by(|a, b| a[0].total_cmp(&b[0]));
-            *value = middle(&near[near.len() * 35 / 100..]);
+            *value = middle_of_light(&mut near, 35);
         }
         let around = |x: usize, y: usize| local[y / CELL * w.div_ceil(CELL) + x / CELL];
         let dark: Vec<f64> =
@@ -782,7 +1142,130 @@ mod tests {
             slope.fold(-0.1, f64::max).atan().to_degrees().clamp(-5., 80.)
         };
         let seen: Vec<f64> = (0..AROUND).map(roof).collect();
-        let (at, yaw, error) = align(&seen, [2., -2.], 60., &town, &flat).unwrap();
+        let (at, yaw, error) = align(&seen, [2., -2.], 60., &Horizon::new(&town, &flat)).unwrap();
         assert!((yaw - 75.).abs() <= 1. && at[0].hypot(at[1]) < 0.1 && error < 0.5, "{at:?} {yaw} {error}");
+    }
+
+    /// Version d'origine, sans atlas ni ordre d'essai : la référence.
+    fn align_simple(seen: &[f64], at: [f64; 2], heading: f64, surface: &Relief, soil: &Relief) -> Option<([f64; 2], f64, f64)> {
+        let model = |p: [f64; 2]| -> Option<Vec<f64>> {
+            let eye = soil.at(p[0], p[1])? + EYE;
+            let toward = |k: usize| {
+                let (sin, cos) = (k as f64 / AROUND as f64 * TAU).sin_cos();
+                let above = surface.top - eye;
+                let mut slope = -0.1f64;
+                for s in 4..(REACH / STEP) as usize {
+                    let r = s as f64 * STEP;
+                    // Plus loin, même le point le plus haut du secteur ne dépasserait plus : inutile de continuer.
+                    if above / if above > 0. { r } else { REACH } <= slope {
+                        break;
+                    }
+                    if let Some(h) = surface.at(p[0] + sin * r, p[1] + cos * r) {
+                        slope = slope.max((h - eye) / r);
+                    }
+                }
+                slope.atan().to_degrees().clamp(-5., 80.)
+            };
+            Some((0..AROUND).map(toward).collect())
+        };
+        let mut best: Option<([f64; 2], f64, f64)> = None;
+        for k in 0..25 {
+            let shift = [(k % 5 - 2) as f64 * 2., (k / 5 - 2) as f64 * 2.];
+            let p = [at[0] + shift[0], at[1] + shift[1]];
+            let Some(roofs) = model(p) else { continue };
+            for turn in -60..=60 {
+                let start = ((heading + turn as f64) * 2.).round() as i64;
+                let gap = |c: usize| {
+                    let k = (c as i64 - AROUND as i64 / 2 + start).rem_euclid(AROUND as i64) as usize;
+                    (roofs[k] - seen[c]).abs().min(12.)
+                };
+                let penalty = 0.05 * shift[0].hypot(shift[1]);
+                let (mut sum, mut error) = (0., f64::MAX);
+                for c in 0..AROUND {
+                    sum += gap(c);
+                    // Les écarts ne font que s'ajouter : on abandonne dès que ce cap ne peut plus gagner.
+                    if c % 32 == 31 || c == AROUND - 1 {
+                        error = sum / AROUND as f64 + penalty;
+                        if best.is_some_and(|b| error >= b.2) {
+                            break;
+                        }
+                    }
+                }
+                if best.is_none_or(|b| error < b.2) {
+                    best = Some((p, start as f64 / 2., error));
+                }
+            }
+        }
+        best
+    }
+
+    /// Ville tirée au hasard : tours, cours sans donnée, sol en pente.
+    fn city(seed: u64) -> (Relief, Relief) {
+        let (w, h) = (640 + (seed as usize % 7), 620);
+        let random = |k: u64| crate::ground::hash(k as i64, seed as i64, 5);
+        let slope = 0.02 * random(1);
+        let ground: Vec<f32> = (0..w * h).map(|k| (slope * (k % w) as f64) as f32).collect();
+        let mut data = ground.clone();
+        for b in 0..60 {
+            let at = |k: u64, n: usize| (random(10 * b + k + 100) * n as f64) as usize;
+            let (x0, y0, dx, dy) = (at(0, w - 90), at(1, h - 90), 8 + at(2, 80), 8 + at(3, 80));
+            let z = if b % 9 == 0 { f32::NAN } else { (3. + 30. * random(10 * b + 104)) as f32 };
+            (y0..y0 + dy).for_each(|y| (x0..x0 + dx).for_each(|x| data[y * w + x] = z));
+        }
+        let relief = |data: Vec<f32>| {
+            let top = data.iter().fold(f32::MIN, |m, &v| m.max(v)) as f64;
+            Relief { x0: -160.3, y0: -155.1, w, h, data, top }
+        };
+        (relief(data), relief(ground))
+    }
+
+    /// Même position, même cap et même écart que la version d'origine, au bit près, jusqu'aux bords du relief.
+    #[test]
+    fn recalage_identique_a_la_version_simple() {
+        let mut found = 0;
+        for seed in 0..24 {
+            let (town, soil) = city(seed);
+            let horizon = Horizon::new(&town, &soil);
+            let random = |k: i64| crate::ground::hash(k, seed as i64, 9);
+            let spread = if seed % 4 == 0 { 330. } else { 60. };
+            let at = [spread * (random(1) - 0.5), spread * (random(2) - 0.5)];
+            let seen: Vec<f64> = match seed % 3 {
+                // Ciel uni : beaucoup d'égalités à départager.
+                0 => vec![0.; AROUND],
+                1 => (0..AROUND as i64).map(|k| 40. * random(k + 50)).collect(),
+                _ => {
+                    let mut roofs = horizon.roofs([at[0] / 3., at[1] / 3.]).unwrap_or(vec![0.; AROUND]);
+                    roofs.rotate_left((random(3) * 700.) as usize);
+                    roofs
+                }
+            };
+            let heading = 360. * random(4);
+            let (fast, simple) =
+                (align(&seen, at, heading, &horizon), align_simple(&seen, at, heading, &town, &soil));
+            assert_eq!(fast.map(|f| (f.0, f.1, f.2.to_bits())), simple.map(|f| (f.0, f.1, f.2.to_bits())), "{seed}");
+            found += fast.is_some() as usize;
+        }
+        assert!(found > 15);
+    }
+
+    #[test]
+    fn medianes_identiques_au_tri() {
+        let random = |k: usize| (crate::ground::hash(k as i64, 3, 8) * 20.).floor();
+        for n in 1..60 {
+            let all: Vec<Lab> = (0..n).map(|k| [random(k), random(k + 1000), random(k + 2000)]).collect();
+            for skip in [35, 95] {
+                let mut sorted = all.clone();
+                sorted.sort_by(|a, b| a[0].total_cmp(&b[0]));
+                let tail = &sorted[n * skip / 100..];
+                let expected: Lab = std::array::from_fn(|k| {
+                    let mut v: Vec<f64> = tail.iter().map(|c| c[k]).collect();
+                    v.sort_by(f64::total_cmp);
+                    v[v.len() / 2]
+                });
+                let mut v: Vec<(Lab, usize)> = all.iter().copied().zip(0..).collect();
+                assert_eq!(middle_of_light(&mut v, skip), expected);
+            }
+        }
+        assert_eq!(median(vec![]), 0.);
     }
 }

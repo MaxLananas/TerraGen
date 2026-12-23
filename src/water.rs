@@ -174,21 +174,57 @@ fn pool_shaped(cells: &[usize], swimming: &[bool], w: usize, scale: f64) -> bool
     blue && area < 1400. && filled > if area < 120. { 0.6 } else { 0.8 }
 }
 
+/// Mer : la BD TOPO n'en donne pas le contour, seule CoSIA la voit. Une nappe basse, au ras du sol, assez grande et
+/// qui sort de la zone ; un toit bleu ou une bâche ne sont rien de tout cela.
+fn is_sea(cells: &[usize], site: &Site, field: &Field, scale: f64) -> bool {
+    let (w, l) = (field.w, field.l);
+    let edge = |i: usize| i % w == 0 || i % w == w - 1 || i / w == 0 || i / w == l - 1;
+    let flush = |i: &&usize| site.surface[**i].is_none_or(|t| t - site.ground[**i] < 0.4);
+    let mut height: Vec<f64> = cells.iter().map(|&i| site.ground[i]).collect();
+    cells.len() as f64 > 150. * scale * scale
+        && cells.iter().any(|&i| edge(i))
+        && cells.iter().filter(flush).count() * 10 > cells.len() * 7
+        && quantile(&mut height, 0.5) < 6.
+}
+
+/// CoSIA laisse la mer en blanc, avec la plage : l'eau en est la partie plate, tout en bas. Son niveau est celui de
+/// la marée le jour du relevé.
+pub fn sea(site: &Site, blank: &[bool], scale: f64) -> Vec<bool> {
+    let known = |i: &usize| blank[*i] && !site.built[*i];
+    let mut height: Vec<f64> = (0..blank.len()).filter(known).map(|i| site.ground[i]).collect();
+    let low = quantile(&mut height, 0.1);
+    let wet = |i: usize| known(&i) && site.ground[i] < low + 0.6;
+    let sea: Vec<bool> = (0..blank.len()).map(|i| low < 3. && wet(i)).collect();
+    let enough = sea.iter().filter(|w| **w).count() as f64 > 150. * scale * scale;
+    if enough { sea } else { vec![false; blank.len()] }
+}
+
+/// Prolonge la mer hors de la zone : le bord de la sélection n'est pas un rivage.
+fn extend_sea(sea: &[bool], field: &Field, far: &mut [bool]) {
+    let wide = field.w + 2 * PAD as usize;
+    let inner = |v: usize, size: usize| v.saturating_sub(PAD as usize).min(size - 1);
+    for (k, wet) in far.iter_mut().enumerate() {
+        *wet |= sea[inner(k / wide, field.l) * field.w + inner(k % wide, field.w)];
+    }
+}
+
 /// `scale` : blocs par mètre.
 pub fn find(site: &Site, field: &Field, hints: &[Hint], scale: f64, report: Report) -> Result<Water> {
     let wait = Waiting::new(report, "Téléchargement de l'eau", &["rivières et étangs", "ruisseaux"]);
     let (areas, lines) = std::thread::scope(|s| {
-        let a = s.spawn(|| {
+        let a = par::spawn(s, || {
             wait.track("rivières et étangs", || ign::buildings("BDTOPO_V3:surface_hydrographique", site.bounds))
         });
-        let b = s.spawn(|| wait.track("ruisseaux", || ign::buildings("BDTOPO_V3:troncon_hydrographique", site.bounds)));
-        (a.join().unwrap(), b.join().unwrap())
+        let b = par::spawn(s, || wait.track("ruisseaux", || ign::buildings("BDTOPO_V3:troncon_hydrographique", site.bounds)));
+        (par::join(a), par::join(b))
     });
     report("Calcul de l'eau", "contours");
     // Les eaux souterraines ou à sec une partie de l'année ne comptent que si CoSIA y voit de l'eau.
+    // Un glacier est fait de neige, pas d'eau.
     let open = |f: &&Footprint| {
         f.props["position_par_rapport_au_sol"].as_str().is_none_or(|p| p == "0")
             && f.props["persistance"].as_str().is_none_or(|p| p == "Permanent")
+            && !f.props["nature"].as_str().is_some_and(|k| k.starts_with("Glacier"))
     };
     let n = hints.len();
     let (w, wide) = (field.w, field.w + 2 * PAD as usize);
@@ -196,7 +232,8 @@ pub fn find(site: &Site, field: &Field, hints: &[Hint], scale: f64, report: Repo
     let mut far = vec![false; wide * (field.l + 2 * PAD as usize)];
     // Plan d'eau dormante de chaque colonne : son niveau est forcément le même partout.
     let mut still = vec![0; n];
-    for (id, f) in areas?.iter().filter(open).enumerate() {
+    let areas = areas?;
+    for (id, f) in areas.iter().filter(open).enumerate() {
         let calm = !f.props["nature"].as_str().is_none_or(|k| k.starts_with("Ecoulement") || k == "Canal");
         let rings = f.rings.iter().map(|r| r.iter().filter_map(|p| from_geo(p[0], p[1])).collect()).collect();
         for [x, z] in build::fill(&rings) {
@@ -210,7 +247,7 @@ pub fn find(site: &Site, field: &Field, hints: &[Hint], scale: f64, report: Repo
         }
     }
     let mapped: Vec<bool> = (0..n).map(|i| far[outer(i)]).collect();
-    let swimming: Vec<bool> = (0..n).map(|i| hints[i] == Hint::Swimming && !mapped[i]).collect();
+    let mut swimming: Vec<bool> = (0..n).map(|i| hints[i] == Hint::Swimming && !mapped[i]).collect();
     let mut mask: Vec<bool> =
         (0..n).map(|i| !site.built[i] && (mapped[i] || matches!(hints[i], Hint::Water | Hint::Swimming))).collect();
     // Contours adoucis : ni dent, ni trou d'un seul bloc.
@@ -229,8 +266,16 @@ pub fn find(site: &Site, field: &Field, hints: &[Hint], scale: f64, report: Repo
     }
     let mut height = site.ground.to_vec();
     // Taches isolées de CoSIA : fontaine, bâche ou ombre, pas un plan d'eau.
-    for cells in field.components(&mask) {
+    let mut sea = vec![false; n];
+    for (id, cells) in field.components(&mask).into_iter().enumerate() {
         let known = cells.iter().any(|&i| mapped[i]);
+        if !known && is_sea(&cells, site, field, scale) {
+            for &i in &cells {
+                (sea[i], swimming[i]) = (true, false);
+                still[i] = areas.len() + 1 + id;
+            }
+            continue;
+        }
         let mut h: Vec<f64> = cells.iter().map(|&i| height[i]).collect();
         let sloped = quantile(&mut h, 0.9) - quantile(&mut h, 0.1) > 1.;
         // CoSIA prend parfois un toit ou un manège bleu pour de l'eau. Absente de la BD TOPO, seule une piscine
@@ -352,6 +397,8 @@ pub fn find(site: &Site, field: &Field, hints: &[Hint], scale: f64, report: Repo
 
     report("Calcul de l'eau", "profondeur");
     (0..n).for_each(|i| far[outer(i)] = mask[i]);
+    (0..n).for_each(|i| sea[i] &= mask[i]);
+    extend_sea(&sea, field, &mut far);
     let near = shores(&far, wide);
     let distance: Vec<f64> = (0..n).map(|i| near[outer(i)].map_or(PAD as f64, |d| d.0)).collect();
     // Demi-largeur : rayon du plus grand disque d'eau qui passe par là.
@@ -453,5 +500,70 @@ pub fn spread<T: Copy>(values: &mut [T], dry: &[bool], field: &Field) {
             values[i] = v;
             left.remove(&i);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ign::Bounds;
+
+    const FIELD: Field = Field { w: 40, l: 30 };
+
+    fn with<T>(ground: &[f64], top: Option<f64>, test: impl Fn(&Site) -> T) -> T {
+        let n = FIELD.w * FIELD.l;
+        let surface = vec![top; n];
+        test(&Site {
+            x0: 0,
+            z0: 0,
+            width: FIELD.w,
+            bounds: Bounds { lon0: 0., lat0: 0., lon1: 0., lat1: 0. },
+            geo: &vec![[0.; 2]; n],
+            ground,
+            slope: &vec![0.; n],
+            surface: &surface,
+            built: &vec![false; n],
+        })
+    }
+
+    fn sea(cells: &[usize], ground: f64, top: Option<f64>) -> bool {
+        with(&[ground; FIELD.w * FIELD.l], top, |site| is_sea(cells, site, &FIELD, 1.))
+    }
+
+    #[test]
+    fn l_eau_est_le_bas_plat_de_ce_que_la_carte_ignore() {
+        // Mer à -3,3 m sur quinze rangées, puis une plage qui monte de 10 cm par bloc.
+        let beach = |i: usize| (i / FIELD.w).saturating_sub(14) as f64;
+        let ground: Vec<f64> = (0..FIELD.w * FIELD.l).map(|i| -3.3 + 0.1 * beach(i)).collect();
+        let blank = vec![true; ground.len()];
+        let wet = with(&ground, None, |site| super::sea(site, &blank, 1.));
+        assert!((0..ground.len()).all(|i| wet[i] == (beach(i) < 6.)));
+        // En altitude, un blanc de la carte n'est qu'un oubli.
+        let high: Vec<f64> = ground.iter().map(|h| h + 200.).collect();
+        assert!(!with(&high, None, |site| super::sea(site, &blank, 1.)).contains(&true));
+        assert!(!with(&ground, None, |site| super::sea(site, &vec![false; blank.len()], 1.)).contains(&true));
+    }
+
+    #[test]
+    fn la_mer_n_est_ni_un_toit_ni_un_bassin() {
+        let shore: Vec<usize> = (0..FIELD.w * 15).collect();
+        assert!(sea(&shore, 0., Some(0.1)) && sea(&shore, -1.2, None));
+        assert!(!sea(&shore, 120., Some(120.)), "en altitude");
+        assert!(!sea(&shore, 3., Some(9.)), "toit bleu");
+        assert!(!sea(&shore[..100], 0., None), "flaque");
+        let inner: Vec<usize> = (5..25).flat_map(|z| (5..35).map(move |x| z * FIELD.w + x)).collect();
+        assert!(!sea(&inner, 0., None), "bassin fermé");
+    }
+
+    #[test]
+    fn la_mer_continue_hors_de_la_zone() {
+        let sea: Vec<bool> = (0..FIELD.w * FIELD.l).map(|i| i / FIELD.w < 15).collect();
+        let wide = FIELD.w + 2 * PAD as usize;
+        let mut far = vec![false; wide * (FIELD.l + 2 * PAD as usize)];
+        extend_sea(&sea, &FIELD, &mut far);
+        assert!(far.iter().enumerate().all(|(k, wet)| *wet == (k / wide < 15 + PAD as usize)));
+        // Au large, seule la vraie rive compte.
+        let near = shores(&far, wide)[(PAD as usize) * wide + PAD as usize];
+        assert_eq!(near.map(|d| d.0), Some(15.));
     }
 }

@@ -3365,6 +3365,7 @@ dependencies = [
  "sha1",
  "ureq 3.6.0",
  "zip",
+ "zopfli",
 ]
 
 [[package]]

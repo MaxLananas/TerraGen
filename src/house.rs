@@ -4,7 +4,7 @@
 
 use crate::build::{Column, Rings};
 use crate::ground::hash;
-use crate::par;
+use crate::{job, par};
 use crate::palette::{self, Block, Catalog, Lab};
 use crate::photo::{Album, Reading, Wall};
 use crate::projection::to_geo;
@@ -181,13 +181,20 @@ impl Town<'_> {
         for (i, &id) in self.own.iter().enumerate().filter(|(i, id)| **id != NONE && self.columns[*i].is_some()) {
             members[id as usize].push(i);
         }
-        // Les bâtiments se lisent indépendamment les uns des autres : un par fil.
+        // Les bâtiments se lisent indépendamment les uns des autres : un par fil. De proche en proche, pour que des
+        // voisins, vus sur les mêmes photos, les trouvent encore ouvertes.
+        let tile = |id: usize| members[id].first().map(|&i| (i / self.width / 32, i % self.width / 32));
+        let mut order: Vec<usize> = (0..plots.len()).collect();
+        order.sort_by_key(|&id| (tile(id), id));
         let done = AtomicUsize::new(0);
-        let shells: Vec<Option<Shell>> = par::each(plots.len(), &|id| {
+        let mut shells: Vec<(usize, Option<Shell>)> = par::each(plots.len(), &|k| {
+            let id = order[k];
             let shell = self.shell(id as u32, &plots[id], &members[id]);
             progress(done.fetch_add(1, Ordering::Relaxed));
-            shell
+            (id, shell)
         });
+        shells.sort_unstable_by_key(|s| s.0);
+        let shells: Vec<Option<Shell>> = shells.into_iter().map(|s| s.1).collect();
         let looks: Vec<Look> = shells
             .iter()
             .enumerate()
@@ -195,6 +202,7 @@ impl Town<'_> {
             .flatten()
             .collect();
         for (id, shell) in shells.iter().enumerate() {
+            job::check();
             if let Some(shell) = shell {
                 self.house(id as u32, &plots[id], shell, &members[id], &looks, &smooth, &mut site, &mut tops);
             }
@@ -232,7 +240,8 @@ impl Town<'_> {
         // Église, monument, château : aucun module d'immeuble, et ni dôme ni clocher rabotés.
         let text = |k: &str| plot.props.and_then(|p| p[k].as_str()).unwrap_or("");
         let unique = is_unique(text("nature"), text("usage_1"));
-        let limit = if unique { i32::MAX } else { (2. * gutter) as i32 + 24 };
+        // Un sol plus haut que la gouttière annoncée ne doit pas inverser les bornes.
+        let limit = if unique { i32::MAX } else { ((2. * gutter) as i32 + 24).max(2 * base + 6) };
         let raw: HashMap<usize, i32> = cells.iter().map(|&i| (i, height(i).clamp(2 * base + 6, limit))).collect();
         // Haut des murs : médiane le long du bord, pour des façades bien droites.
         let straight = |r: i32, of: &HashMap<usize, i32>| -> HashMap<usize, i32> {
@@ -378,7 +387,7 @@ impl Town<'_> {
         };
         // Le jeu assombrit les faces verticales : à bloc égal, le mur paraîtrait plus foncé que sur la photo.
         let color = {
-            let lift = (color[0] * 1.12).min(92.).max(color[0]) / color[0];
+            let lift = (color[0] * 1.12).min(92.).max(color[0]) / color[0].max(1e-6);
             color.map(|v| v * lift)
         };
         // Même teinte et même clarté sur tout le dégradé, quitte à n'avoir que deux nuances.

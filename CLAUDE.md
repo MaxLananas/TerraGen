@@ -7,6 +7,8 @@ Application Rust (egui) : une zone de France choisie sur une carte devient un `.
 ```bash
 cargo build --release --examples --bins
 cargo test --release
+cargo test --release --test mesures -- --ignored --nocapture   # banc sur les zones de référence, cache froid puis chaud
+TERRAGEN_VAGUE=0-47 cargo test --release --test vagues -- --ignored --nocapture   # lieux au hasard en France, anomalies signalées
 cargo clippy --release
 cargo fmt -p terragen          # jamais sur crates/mc-exporter
 ./target/release/terragen gen out/zone.schem <lat,lon> <lat,lon> <lat,lon>...
@@ -35,9 +37,13 @@ Zones de référence :
 | `src/photo.rs` | photos Panoramax : recalage sur la ligne de toits du LiDAR, redressement, lecture |
 | `src/trees.rs` | arbres du LiDAR → modèles de `assets/arbres.json.gz` |
 | `src/palette.rs` | couleur des blocs (OKLab), dégradés (`shades`) |
-| `src/ign.rs` | téléchargements et cache disque (`~/.cache/terragen`, `%LOCALAPPDATA%\terragen`) |
+| `src/ign.rs` | couches de l'IGN et d'OpenStreetMap |
+| `src/net.rs` | téléchargements, limites de chaque serveur, cache disque (`~/.cache/terragen`, `%LOCALAPPDATA%\terragen`) |
+| `src/job.rs`, `par.rs` | annulation, calcul sur tous les cœurs |
+| `src/estimate.rs`, `trace.rs` | durée probable d'une zone, mesures |
 | `src/projection.rs` | projection BTE, portée de Terra++ |
-| `src/schem.rs`, `app.rs`, `map.rs` | écriture du `.schem`, interface, carte |
+| `src/schem.rs`, `gzip.rs` | écriture du `.schem`, compression |
+| `src/app.rs`, `map.rs` | interface, carte |
 | `crates/mc-exporter` | copie du dépôt MC Exporter (modèles de blocs, aperçu 3D) |
 
 ## Règles de construction
@@ -58,9 +64,11 @@ Zones de référence :
 - `trapdoor[facing=north,open=true]` : le panneau est du côté **sud** de la case.
 - Les photos doivent rester compressées en mémoire : des centaines de vues ouvertes saturent la RAM.
 - Overpass refuse les demandes rapprochées, d'où les relances espacées dans `ign::openstreetmap`.
-- L'IGN renvoie parfois ses erreurs en XML avec un code 200.
+- L'IGN renvoie parfois ses erreurs en XML avec un code 200, et laisse parfois une image deux minutes sans réponse.
+- `panoramax.openstreetmap.fr` admet une soixantaine de photos d'affilée, puis une par seconde : c'est ce qui dure le plus à froid.
+- Un fil se lance avec `par::spawn`, sinon l'annulation ne l'atteint pas ; pas de `job::check` sous verrou.
 - `Scene::y_range` doit couvrir tout nouveau bloc ajouté.
-- Le collage se fait avec `//paste -o -m !structure_void`.
+- Hors de la sélection, le `.schem` contient de l'air : le collage se fait avec `//paste -o -a`, sinon l'air efface les alentours.
 
 ## Conventions
 
