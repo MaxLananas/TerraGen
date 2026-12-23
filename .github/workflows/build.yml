@@ -36,7 +36,19 @@ jobs:
             libxkbcommon-dev libwayland-dev libgl1-mesa-dev libudev-dev
 
       - uses: Swatinem/rust-cache@v2
-      - run: cargo test --release
+      - name: Tests
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test --release 2>&1 | tee test.log
+          status=$?
+          # Les erreurs remontent en annotations, lisibles même sans les journaux complets.
+          if [ "$status" -ne 0 ]; then
+            grep -E "error|panicked|FAILED|failures" test.log | head -40 | while IFS= read -r line; do
+              echo "::error::${line:0:500}"
+            done
+          fi
+          exit "$status"
 
       - name: Build and package
         shell: bash
