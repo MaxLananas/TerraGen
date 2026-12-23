@@ -181,13 +181,20 @@ impl Town<'_> {
         for (i, &id) in self.own.iter().enumerate().filter(|(i, id)| **id != NONE && self.columns[*i].is_some()) {
             members[id as usize].push(i);
         }
-        // Les bâtiments se lisent indépendamment les uns des autres : un par fil.
+        // Les bâtiments se lisent indépendamment les uns des autres : un par fil. De proche en proche, pour que des
+        // voisins, vus sur les mêmes photos, les trouvent encore ouvertes.
+        let tile = |id: usize| members[id].first().map(|&i| (i / self.width / 32, i % self.width / 32));
+        let mut order: Vec<usize> = (0..plots.len()).collect();
+        order.sort_by_key(|&id| (tile(id), id));
         let done = AtomicUsize::new(0);
-        let shells: Vec<Option<Shell>> = par::each(plots.len(), &|id| {
+        let mut shells: Vec<(usize, Option<Shell>)> = par::each(plots.len(), &|k| {
+            let id = order[k];
             let shell = self.shell(id as u32, &plots[id], &members[id]);
             progress(done.fetch_add(1, Ordering::Relaxed));
-            shell
+            (id, shell)
         });
+        shells.sort_unstable_by_key(|s| s.0);
+        let shells: Vec<Option<Shell>> = shells.into_iter().map(|s| s.1).collect();
         let looks: Vec<Look> = shells
             .iter()
             .enumerate()

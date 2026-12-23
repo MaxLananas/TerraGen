@@ -13,12 +13,8 @@ const END: [u8; 2] = [3, 0];
 /// Bloc vide qui ramène le flux au début d'un octet.
 const ALIGN: [u8; 4] = [0, 0, 0xff, 0xff];
 
-pub fn pack(data: &[u8], out: impl Write) -> Result<()> {
-    pack_by(PIECE, data, out)
-}
-
-pub fn pack_by(piece: usize, data: &[u8], mut out: impl Write) -> Result<()> {
-    let pieces: Vec<&[u8]> = data.chunks(piece).collect();
+pub fn pack(data: &[u8], mut out: impl Write) -> Result<()> {
+    let pieces: Vec<&[u8]> = data.chunks(PIECE).collect();
     let packed = par::each(pieces.len(), &|k| -> std::io::Result<(Vec<u8>, Crc)> {
         let mut crc = Crc::new();
         crc.update(pieces[k]);

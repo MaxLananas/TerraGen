@@ -127,16 +127,6 @@ fn zones_de_reference() {
                     let write = Instant::now();
                     let mut raw = Vec::new();
                     schem::write(s, None, &mut raw).unwrap();
-                    if settled {
-                        let plain = schem::encode(s, None).unwrap();
-                        text += &format!(" ; brut {} o", plain.len());
-                        for piece in [1 << 20, 1 << 19, 3 << 17, 1 << 18, 1 << 17] {
-                            let (t, cpu, mut file) = (Instant::now(), usage().0, Vec::new());
-                            terragen::gzip::pack_by(piece, &plain, &mut file).unwrap();
-                            let (t, cpu) = (t.elapsed().as_secs_f64(), usage().0 - cpu);
-                            text += &format!("\n{} Kio : {} o, {t:.2} s, CPU {cpu:.1}", piece >> 10, file.len());
-                        }
-                    }
                     text += &format!(
                         " ; .schem {:.2} s, {} o\nempreintes sol, arbres, bâtiments {:?}\n{}",
                         write.elapsed().as_secs_f64(),

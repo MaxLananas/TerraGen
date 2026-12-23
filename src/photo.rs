@@ -249,14 +249,15 @@ fn skyline(image: &RgbImage) -> Vec<f64> {
     (0..AROUND).map(|c| (90. - row(c) as f64 / 2.).clamp(-5., 80.)).collect()
 }
 
-/// Côté, en cases du relief, des blocs de l'atlas des hauteurs.
+/// Points lus d'affilée le long d'une direction. Ils tiennent à `AROUND_MID` cases du milieu du tronçon.
 const BLOCK: usize = 8;
+const AROUND_MID: usize = BLOCK / 2;
 
 /// Ce que l'appareil voit autour de lui, d'après le LiDAR.
 struct Horizon<'a> {
     surface: &'a Relief,
     soil: &'a Relief,
-    /// Plus haut point de chaque bloc et de ses huit voisins, avec une rangée de marge tout autour.
+    /// Plus haut point à `AROUND_MID` cases de chaque case, avec cette même marge tout autour.
     tops: Vec<f32>,
     wide: usize,
     /// Sinus et cosinus de chaque direction.
@@ -265,61 +266,78 @@ struct Horizon<'a> {
 
 impl<'a> Horizon<'a> {
     fn new(surface: &'a Relief, soil: &'a Relief) -> Self {
-        let (wide, long) = (surface.w.div_ceil(BLOCK) + 2, surface.h.div_ceil(BLOCK) + 2);
-        let mut own = vec![f32::MIN; wide * long];
-        for (k, &v) in surface.data.iter().enumerate() {
-            let top = &mut own[(k / surface.w / BLOCK + 1) * wide + k % surface.w / BLOCK + 1];
-            // `max` ignore les cases sans donnée.
-            *top = top.max(v);
+        let span = 2 * AROUND_MID;
+        let (wide, long) = (surface.w + span, surface.h + span);
+        // En ligne puis en colonne ; `max` ignore les cases sans donnée.
+        let mut rows = vec![f32::MIN; wide * surface.h];
+        for (row, data) in rows.chunks_exact_mut(wide).zip(surface.data.chunks_exact(surface.w.max(1))) {
+            for shift in 0..=span {
+                row[shift..].iter_mut().zip(data).for_each(|(top, &v)| *top = top.max(v));
+            }
         }
-        let near = |k: usize| {
-            let (i, j) = (k % wide, k / wide);
-            let rows = j.saturating_sub(1)..(j + 2).min(long);
-            rows.flat_map(|y| (i.saturating_sub(1)..(i + 2).min(wide)).map(move |x| y * wide + x))
-                .fold(f32::MIN, |m, n| m.max(own[n]))
-        };
-        let tops = (0..wide * long).map(near).collect();
+        let mut tops = vec![f32::MIN; wide * long];
+        for (j, top) in tops.chunks_exact_mut(wide).enumerate() {
+            for y in j.saturating_sub(span)..(j + 1).min(surface.h) {
+                top.iter_mut().zip(&rows[y * wide..]).for_each(|(top, &v)| *top = top.max(v));
+            }
+        }
         let ways = (0..AROUND).map(|k| (k as f64 / AROUND as f64 * TAU).sin_cos()).collect();
         Horizon { surface, soil, tops, wide, ways }
     }
 
-    /// Aucun relief lu à moins d'un bloc de ce point n'est plus haut que cela.
+    /// Aucun relief lu dans un tronçon centré sur ce point n'est plus haut que cela.
     fn top(&self, x: f64, y: f64) -> Option<f64> {
-        let cell = |v: f64, from: f64| ((v - from) / STEP / BLOCK as f64).floor() + 1.;
+        let cell = |v: f64, from: f64| (v - from) / STEP + AROUND_MID as f64;
         let (i, j) = (cell(x, self.surface.x0), cell(y, self.surface.y0));
-        if i < 0. || j < 0. || i >= self.wide as f64 {
+        if i < 0. || j < 0. || i as usize >= self.wide {
             return None;
         }
-        self.tops.get(j as usize * self.wide + i as usize).map(|&v| v as f64).filter(|v| *v > f32::MIN as f64)
+        self.tops.get(j as usize * self.wide + i as usize).filter(|v| **v > f32::MIN).map(|&v| v as f64)
     }
 
     /// Hauteur de la ligne de toits dans chaque direction, en degrés, vue du sol en `p`.
     fn roofs(&self, p: [f64; 2]) -> Option<Vec<f64>> {
         const LAST: usize = (REACH / STEP) as usize;
+        const { assert!((LAST - 4).is_multiple_of(BLOCK)) };
         let eye = self.soil.at(p[0], p[1])? + EYE;
         let above = self.surface.top - eye;
+        // Tronçon du plus haut point de la direction précédente : lu d'abord, il écarte presque tous les autres.
+        // La réponse est un maximum, l'ordre des lectures n'y change rien.
+        let mut first = None;
         let toward = |&(sin, cos): &(f64, f64)| {
             let mut slope = -0.1f64;
+            let mut highest = first;
+            let mut read = |from: usize, slope: &mut f64| {
+                for s in from..from + BLOCK {
+                    let r = s as f64 * STEP;
+                    if let Some(h) = self.surface.at(p[0] + sin * r, p[1] + cos * r) {
+                        let rise = (h - eye) / r;
+                        if rise > *slope {
+                            *slope = rise;
+                            highest = Some(from);
+                        }
+                    }
+                }
+            };
+            first.iter().for_each(|&from| read(from, &mut slope));
             for from in (4..LAST).step_by(BLOCK) {
-                let (near, to) = (from as f64 * STEP, (from + BLOCK).min(LAST));
+                let near = from as f64 * STEP;
                 // Plus loin, même le point le plus haut du secteur ne dépasserait plus : inutile de continuer.
                 if above / if above > 0. { near } else { REACH } <= slope {
                     break;
                 }
-                // Le tronçon tient dans un bloc et ses voisins : si leur sommet ne dépasse pas, aucun point non plus.
+                if first == Some(from) {
+                    continue;
+                }
+                // Si le plus haut point des environs du tronçon ne dépasse pas, aucun des siens non plus.
                 let mid = (from as f64 + (BLOCK - 1) as f64 / 2.) * STEP;
                 let Some(top) = self.top(p[0] + sin * mid, p[1] + cos * mid) else { continue };
                 let rise = top - eye;
-                if rise / if rise > 0. { near } else { (to - 1) as f64 * STEP } <= slope {
-                    continue;
-                }
-                for s in from..to {
-                    let r = s as f64 * STEP;
-                    if let Some(h) = self.surface.at(p[0] + sin * r, p[1] + cos * r) {
-                        slope = slope.max((h - eye) / r);
-                    }
+                if rise / if rise > 0. { near } else { (from + BLOCK - 1) as f64 * STEP } > slope {
+                    read(from, &mut slope);
                 }
             }
+            first = highest;
             slope.atan().to_degrees().clamp(-5., 80.)
         };
         Some(self.ways.iter().map(toward).collect())
@@ -340,7 +358,7 @@ fn align(seen: &[f64], at: [f64; 2], heading: f64, horizon: &Horizon) -> Option<
     let mut rank = (0, 0);
     for k in places {
         let p = [at[0] + shift(k)[0], at[1] + shift(k)[1]];
-        let Some(mut roofs) = crate::trace::time("recalage : horizon", || horizon.roofs(p)) else { continue };
+        let Some(mut roofs) = horizon.roofs(p) else { continue };
         // Deux tours à la suite : chaque cap est une simple tranche.
         roofs.extend_from_within(..);
         let penalty = 0.05 * far(k);
