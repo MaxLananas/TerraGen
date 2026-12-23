@@ -9,7 +9,6 @@
 use crate::job;
 use std::panic::resume_unwind;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Condvar, Mutex, PoisonError};
 use std::thread::{self, Scope, ScopedJoinHandle};
 
 /// Éléments calculés entre deux vérifications d'annulation.
@@ -32,33 +31,6 @@ pub fn join<T>(job: ScopedJoinHandle<T>) -> T {
 /// Nombre de fils de calcul utiles, borné par le matériel disponible.
 pub fn threads() -> usize {
     thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(1, 32)
-}
-
-/// Places de calcul, quand plus de fils que de cœurs attendent le réseau.
-pub struct Gate(Mutex<usize>, Condvar);
-
-impl Gate {
-    pub fn new(places: usize) -> Gate {
-        Gate(Mutex::new(places.max(1)), Condvar::new())
-    }
-
-    /// Exécute `work` dès qu'une place se libère. `work` ne doit pas en redemander une.
-    pub fn pass<T>(&self, work: impl FnOnce() -> T) -> T {
-        struct Place<'a>(&'a Gate);
-        impl Drop for Place<'_> {
-            fn drop(&mut self) {
-                *self.0.0.lock().unwrap_or_else(PoisonError::into_inner) += 1;
-                self.0.1.notify_one();
-            }
-        }
-        let free = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut free = self.1.wait_while(free, |n| *n == 0).unwrap_or_else(PoisonError::into_inner);
-        *free -= 1;
-        drop(free);
-        let _place = Place(self);
-        job::check();
-        work()
-    }
 }
 
 /// Calcule `f(i)` pour `0..n` en parallèle et rend les valeurs dans l'ordre.
@@ -167,29 +139,6 @@ mod tests {
     fn chacun_dans_l_ordre() {
         assert_eq!(each(100, &|i| i * 3), (0..100).map(|i| i * 3).collect::<Vec<_>>());
         assert!(each(0, &|i| i).is_empty());
-    }
-
-    #[test]
-    fn jamais_plus_de_calculs_que_de_places() {
-        let (gate, busy, most) = (Gate::new(2), AtomicUsize::new(0), AtomicUsize::new(0));
-        thread::scope(|s| {
-            for k in 0..12 {
-                let (gate, busy, most) = (&gate, &busy, &most);
-                s.spawn(move || {
-                    let work = || {
-                        most.fetch_max(busy.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
-                        thread::sleep(std::time::Duration::from_millis(5));
-                        busy.fetch_sub(1, Ordering::SeqCst);
-                        // Une place se rend aussi quand le calcul s'interrompt.
-                        if k == 3 {
-                            resume_unwind(Box::new(()));
-                        }
-                    };
-                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| gate.pass(work)));
-                });
-            }
-        });
-        assert_eq!((most.into_inner(), *gate.0.lock().unwrap()), (2, 2));
     }
 
     #[test]

@@ -165,40 +165,63 @@ fn middle(v: &[Lab]) -> Lab {
     std::array::from_fn(|k| median(v.iter().map(|c| c[k]).collect()))
 }
 
+/// Ce qui sert d'une photo trouvée.
+struct Candidate {
+    place: [f64; 2],
+    heading: Option<f64>,
+    day: String,
+    url: Option<String>,
+}
+
+impl Candidate {
+    /// Vues à 360° seulement, avec leur identifiant.
+    fn read(f: &Value) -> Option<(String, Candidate)> {
+        let p = &f["properties"];
+        if p["pers:interior_orientation"]["field_of_view"].as_f64() != Some(360.) {
+            return None;
+        }
+        let c = &f["geometry"]["coordinates"];
+        let candidate = Candidate {
+            place: [c[0].as_f64().unwrap_or(0.), c[1].as_f64().unwrap_or(0.)],
+            heading: p["view:azimuth"].as_f64(),
+            day: p["datetime"].as_str().and_then(|d| d.get(..10)).unwrap_or("").to_string(),
+            url: f["assets"]["sd"]["href"].as_str().map(str::to_string),
+        };
+        Some((f["id"].as_str().unwrap_or("").to_string(), candidate))
+    }
+}
+
 /// Vues à 360° de l'emprise, coupée en quatre là où le serveur n'a pas tout donné.
-fn search(b: Bounds) -> Result<HashMap<String, Value>> {
+fn search(b: Bounds) -> Result<Found> {
     const PAGE: usize = 500;
     let mut out = HashMap::new();
     let mut areas = vec![b];
     for depth in 0.. {
         // Par niveau : les quarts se demandent ensemble, au rythme que `net` accorde au serveur.
-        let pages = par::each_on(4, areas.len(), &|k| -> Result<Vec<Value>> {
+        let pages = par::each_on(4, areas.len(), &|k| -> Result<(usize, Vec<(String, Candidate)>)> {
             let b = areas[k];
             let url = format!(
                 "https://api.panoramax.xyz/api/search?bbox={:.6},{:.6},{:.6},{:.6}&limit={PAGE}",
                 b.lon0, b.lat0, b.lon1, b.lat1
             );
             let mut json: Value = serde_json::from_slice(&net::fetch(&url, Kind::Json)?)?;
+            // Réduite aussitôt : la fiche complète de chaque photo pèse des dizaines de kilo-octets.
             match json["features"].take() {
-                Value::Array(found) => Ok(found),
+                Value::Array(found) => Ok((found.len(), found.iter().filter_map(Candidate::read).collect())),
                 _ => Err("réponse Panoramax illisible".into()),
             }
         });
         let mut next = Vec::new();
         for (b, found) in areas.iter().zip(pages) {
-            let found = found?;
-            if found.len() >= PAGE && depth < 9 {
+            let (count, found) = found?;
+            if count >= PAGE && depth < 9 {
                 let (lon, lat) = ((b.lon0 + b.lon1) / 2., (b.lat0 + b.lat1) / 2.);
                 for (lon0, lon1) in [(b.lon0, lon), (lon, b.lon1)] {
                     next.extend([(b.lat0, lat), (lat, b.lat1)].map(|(lat0, lat1)| Bounds { lon0, lat0, lon1, lat1 }));
                 }
                 continue;
             }
-            for f in found {
-                if f["properties"]["pers:interior_orientation"]["field_of_view"].as_f64() == Some(360.) {
-                    out.insert(f["id"].as_str().unwrap_or("").to_string(), f);
-                }
-            }
+            out.extend(found);
         }
         if next.is_empty() {
             break;
@@ -404,7 +427,7 @@ struct Sight {
     heading: f64,
 }
 
-type Found = HashMap<String, Value>;
+type Found = HashMap<String, Candidate>;
 type Task<T> = JoinHandle<Outcome<T>>;
 
 fn apart<T: Send + 'static>(token: Token, work: impl FnOnce() -> Result<T> + Send + 'static) -> Task<T> {
@@ -471,16 +494,14 @@ impl Album {
         // Une photo tous les quelques mètres suffit, mais on garde plusieurs passages : pluie, nuit, arbres.
         let mut ids: Vec<&String> = found.keys().collect();
         ids.sort();
-        let mut kept: HashMap<(i64, i64, &str), &Value> = HashMap::new();
+        let mut kept: HashMap<(i64, i64, &str), &Candidate> = HashMap::new();
         for f in ids.iter().map(|id| &found[*id]) {
-            let c = &f["geometry"]["coordinates"];
-            let place = [c[0].as_f64().unwrap_or(0.), c[1].as_f64().unwrap_or(0.)];
-            if !useful(place) {
+            // Sans position, elle est au large de l'Afrique : jamais utile.
+            if !useful(f.place) {
                 continue;
             }
-            let p = frame.flat(place);
-            let day = f["properties"]["datetime"].as_str().and_then(|d| d.get(..10)).unwrap_or("");
-            kept.entry(((p[0] / 3.).floor() as i64, (p[1] / 3.).floor() as i64, day)).or_insert(f);
+            let p = frame.flat(f.place);
+            kept.entry(((p[0] / 3.).floor() as i64, (p[1] / 3.).floor() as i64, f.day.as_str())).or_insert(f);
         }
         let mut list: Vec<_> = kept.into_iter().collect();
         list.sort_by_key(|(k, _)| *k);
@@ -492,26 +513,19 @@ impl Album {
             let [surface, soil] = land.get()?.as_ref().ok()?;
             Some(horizon.get_or_init(|| Horizon::new(surface, soil)))
         };
-        let gate = par::Gate::new(par::threads());
         let steps: [AtomicUsize; 4] = std::array::from_fn(|_| AtomicUsize::new(0));
         let pass = |k: usize| steps[k].fetch_add(1, Ordering::Relaxed);
-        let look = |f: &Value| -> std::result::Result<Sight, &'static str> {
-            const NO_DATA: &str = "sans position ni cap";
-            let c = &f["geometry"]["coordinates"];
-            let known = (c[0].as_f64(), c[1].as_f64(), f["properties"]["view:azimuth"].as_f64());
-            let (Some(lon), Some(lat), Some(heading)) = known else { return Err(NO_DATA) };
-            let url = f["assets"]["sd"]["href"].as_str().ok_or("sans image")?;
+        let look = |f: &Candidate| -> std::result::Result<Sight, &'static str> {
+            let heading = f.heading.ok_or("sans cap")?;
+            let url = f.url.as_deref().ok_or("sans image")?;
             let file = trace::time("photos : lecture ou téléchargement", || net::fetch(url, Kind::Image));
             let file = file.map_err(|_| LOST)?;
             pass(0);
-            // Une vue ouverte est lourde : pas plus à la fois que de cœurs pour la lire.
-            let roofs = gate.pass(|| -> std::result::Result<_, &'static str> {
-                let image = trace::time("photos : décodage", || image::load_from_memory(&file));
-                let image = image.map_err(|_| "illisibles")?.to_rgb8();
-                pass(1);
-                Ok(trace::time("photos : ligne de toits", || skyline(&image)))
-            })?;
-            Ok(Sight { file, roofs, place: frame.flat([lon, lat]), heading })
+            let image = trace::time("photos : décodage", || image::load_from_memory(&file));
+            let image = image.map_err(|_| "illisibles")?.to_rgb8();
+            pass(1);
+            let roofs = trace::time("photos : ligne de toits", || skyline(&image));
+            Ok(Sight { file, roofs, place: frame.flat(f.place), heading })
         };
         let settle = |s: Sight, horizon: &Horizon| -> std::result::Result<Shot, &'static str> {
             let found = trace::time("photos : recalage", || align(&s.roofs, s.place, s.heading, horizon));
@@ -527,7 +541,7 @@ impl Album {
         // Une file par serveur : le plus lent ne retient pas les photos des autres.
         let mut queues: BTreeMap<&str, (AtomicUsize, Vec<usize>)> = BTreeMap::new();
         for (k, (_, f)) in list.iter().enumerate() {
-            queues.entry(net::host_of(f["assets"]["sd"]["href"].as_str().unwrap_or(""))).or_default().1.push(k);
+            queues.entry(net::host_of(f.url.as_deref().unwrap_or(""))).or_default().1.push(k);
         }
         let (done, lost) = (AtomicUsize::new(0), AtomicUsize::new(0));
         let tell = || {
@@ -547,7 +561,7 @@ impl Album {
                 if let Some(horizon) = ready() {
                     for (k, sight) in waiting.drain(..) {
                         job::check();
-                        out.push((k, gate.pass(|| settle(sight, horizon))));
+                        out.push((k, settle(sight, horizon)));
                         tell();
                     }
                 } else if !left {
