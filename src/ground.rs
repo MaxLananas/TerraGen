@@ -882,9 +882,18 @@ pub fn paint(site: &Site, catalog: &Catalog, report: Report) -> Result<Paint> {
     let lights: Vec<f64> = par::map(n, &|i| light(rgb[i]));
     let samples: Vec<bool> = par::map(n, &|i| clear[i] && hard(kind[i].0));
     report("Couleurs de la photo", "recherche du soleil pour effacer les ombres");
-    let mut shade = field.sun(site.ground, &top, &lights, &samples).unwrap_or_else(|| {
-        warnings
-            .push("Ombres de la photo non retrouvées : la teinte du sol peut être plus sombre par endroits.".into());
+    // Sans rien de haut, il n'y a pas d'ombre à chercher.
+    let tall = (0..n).filter(|&i| top[i] - site.ground[i] > 2.5).count() * 100 > n;
+    let sun = |samples: &[bool]| field.sun(site.ground, &top, &lights, samples);
+    // À la campagne, trop peu de sol dur pour lire les ombres : l'herbe les montre aussi.
+    let open = || par::map(n, &|i| clear[i] && !matches!(kind[i].0, Role::Water | Role::Swimming | Role::Built));
+    let found = if tall { sun(&samples).or_else(|| sun(&open())) } else { None };
+    let mut shade = found.unwrap_or_else(|| {
+        if tall {
+            warnings.push(
+                "Ombres de la photo non retrouvées : la teinte du sol peut être plus sombre par endroits.".into(),
+            );
+        }
         vec![false; n]
     });
     let middle = |shade: &[bool], want: bool, k: usize, r: Role| {

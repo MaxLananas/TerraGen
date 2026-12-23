@@ -236,21 +236,37 @@ pub fn build(zone: &[[f64; 2]], y_offset: i32, catalog: Option<&Catalog>, report
         (par::join(a), par::join(b))
     });
     let (mnt, mns) = (mnt?, mns?);
-    let ground: Vec<f64> = {
-        let sampled: Vec<Option<f64>> = par::map(size, &|i| mnt.sample(geo[i][0], geo[i][1]));
-        sampled
-            .into_iter()
-            .map(|h| h.ok_or("pas de LiDAR HD sur toute la zone"))
-            .collect::<std::result::Result<_, _>>()?
-    };
+    let sample = |r: &ign::Raster| -> Vec<Option<f64>> { par::map(size, &|i| r.sample(geo[i][0], geo[i][1])) };
+    let mut ground = sample(&mnt);
+    let mut surface = sample(&mns);
+    // Le LiDAR HD ne couvre pas encore toute la France : les relevés précédents bouchent ses trous.
+    let holes = ground.iter().filter(|h| h.is_none()).count();
+    let mut older = None;
+    if holes > 0 {
+        let wait = Waiting::new(report, "Relief sans LiDAR HD", &["sol", "toits et arbres"]);
+        let (soil, tops) = std::thread::scope(|s| {
+            let a = par::spawn(s, || wait.track("sol", || ign::older("MNT", bounds)));
+            let b = par::spawn(s, || wait.track("toits et arbres", || ign::older("MNS", bounds)));
+            (par::join(a), par::join(b))
+        });
+        let soil = soil?;
+        ground.iter_mut().zip(sample(&soil)).for_each(|(h, old)| *h = h.or(old));
+        // Sans ces toits-là, la BD TOPO donne encore la hauteur des bâtiments.
+        if let Ok(tops) = tops {
+            surface.iter_mut().zip(sample(&tops)).for_each(|(h, old)| *h = h.or(old));
+        }
+        older = Some(soil);
+    }
+    let ground: Vec<f64> =
+        ground.into_iter().map(|h| h.ok_or("pas de relief connu sur toute la zone")).collect::<std::result::Result<_, _>>()?;
     // Dénivelé d'un bord à l'autre de chaque bloc.
     let slope: Vec<f64> = par::map(size, &|i| {
         let p = [(i as i32 % grid.w + x0) as f64 + 0.5, (i as i32 / grid.w + z0) as f64 + 0.5];
-        let at = |dx: f64, dz: f64| to_geo(p[0] + dx, p[1] + dz).and_then(|g| mnt.sample(g[0], g[1]));
+        let read = |g: [f64; 2]| mnt.sample(g[0], g[1]).or_else(|| older.as_ref()?.sample(g[0], g[1]));
+        let at = |dx: f64, dz: f64| to_geo(p[0] + dx, p[1] + dz).and_then(read);
         let gap = |a: Option<f64>, b: Option<f64>| a.zip(b).map_or(0., |(a, b)| a - b);
         gap(at(0.5, 0.), at(-0.5, 0.)).hypot(gap(at(0., 0.5), at(0., -0.5)))
     });
-    let surface: Vec<Option<f64>> = par::map(size, &|i| mns.sample(geo[i][0], geo[i][1]));
 
     // Altitudes de gouttière de la BD TOPO, posées sur la grille.
     let mut reference = vec![f64::NAN; size];
@@ -360,6 +376,12 @@ pub fn build(zone: &[[f64; 2]], y_offset: i32, catalog: Option<&Catalog>, report
         let site =
             Site { x0, z0, width, bounds, geo: &geo, ground: &ground, slope: &slope, surface: &surface, built: &built };
         let mut paint = crate::trace::time("sol : total", || ground::paint(&site, catalog, report))?;
+        if holes > 0 {
+            let part = (100 * holes).div_ceil(size);
+            paint.warnings.push(format!(
+                "Pas encore de LiDAR HD sur {part} % de la zone : relief pris dans des relevés plus anciens, moins précis."
+            ));
+        }
         // Sans photos, on construit quand même ; mais on le dit.
         let album = match par::join(album) {
             Outcome::Completed(album) => album,

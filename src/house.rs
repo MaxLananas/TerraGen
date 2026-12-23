@@ -233,7 +233,8 @@ impl Town<'_> {
         // Église, monument, château : aucun module d'immeuble, et ni dôme ni clocher rabotés.
         let text = |k: &str| plot.props.and_then(|p| p[k].as_str()).unwrap_or("");
         let unique = is_unique(text("nature"), text("usage_1"));
-        let limit = if unique { i32::MAX } else { (2. * gutter) as i32 + 24 };
+        // Un sol plus haut que la gouttière annoncée ne doit pas inverser les bornes.
+        let limit = if unique { i32::MAX } else { ((2. * gutter) as i32 + 24).max(2 * base + 6) };
         let raw: HashMap<usize, i32> = cells.iter().map(|&i| (i, height(i).clamp(2 * base + 6, limit))).collect();
         // Haut des murs : médiane le long du bord, pour des façades bien droites.
         let straight = |r: i32, of: &HashMap<usize, i32>| -> HashMap<usize, i32> {
@@ -379,7 +380,7 @@ impl Town<'_> {
         };
         // Le jeu assombrit les faces verticales : à bloc égal, le mur paraîtrait plus foncé que sur la photo.
         let color = {
-            let lift = (color[0] * 1.12).min(92.).max(color[0]) / color[0];
+            let lift = (color[0] * 1.12).min(92.).max(color[0]) / color[0].max(1e-6);
             color.map(|v| v * lift)
         };
         // Même teinte et même clarté sur tout le dégradé, quitte à n'avoir que deux nuances.

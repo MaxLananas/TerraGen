@@ -240,6 +240,18 @@ fn mosaic(
 
 /// Grille LiDAR HD : `MNT` (sol) ou `MNS` (dessus de tout), à 50 cm.
 pub fn lidar(kind: &str, b: Bounds) -> Result<Raster> {
+    grid(&format!("IGNF_LIDAR-HD_{kind}_ELEVATION.ELEVATIONGRIDCOVERAGE.WGS84G"), b)
+        .map_err(|e| format!("grille {kind} : {e}").into())
+}
+
+/// Même grille d'après les relevés précédents, moins précis, pour les endroits que le LiDAR HD n'a pas encore.
+pub fn older(kind: &str, b: Bounds) -> Result<Raster> {
+    let layer = if kind == "MNS" { ".MNS" } else { "" };
+    grid(&format!("ELEVATION.ELEVATIONGRIDCOVERAGE.HIGHRES{layer}"), b)
+        .map_err(|e| format!("ancien {kind} : {e}").into())
+}
+
+fn grid(layer: &str, b: Bounds) -> Result<Raster> {
     let [x0, y0] = mercator(b.lon0, b.lat0);
     let [x1, y1] = mercator(b.lon1, b.lat1);
     let px = PIXEL / ((b.lat0 + b.lat1) / 2.).to_radians().cos();
@@ -247,7 +259,7 @@ pub fn lidar(kind: &str, b: Bounds) -> Result<Raster> {
     let raw = mosaic(
         &format!(
             "https://data.geopf.fr/wms-r/wms?SERVICE=WMS&VERSION=1.3.0&REQUEST=GetMap\
-             &LAYERS=IGNF_LIDAR-HD_{kind}_ELEVATION.ELEVATIONGRIDCOVERAGE.WGS84G&STYLES=&CRS=EPSG:3857"
+             &LAYERS={layer}&STYLES=&CRS=EPSG:3857"
         ),
         "image/x-bil;bits=32",
         [x0, y1],
@@ -256,8 +268,7 @@ pub fn lidar(kind: &str, b: Bounds) -> Result<Raster> {
         |pixels| Kind::Raw(4 * pixels),
         4,
         &Ok,
-    )
-    .map_err(|e| format!("grille {kind} : {e}"))?;
+    )?;
     let data = raw.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
     Ok(Raster { x0, y1, px, width, height, data })
 }

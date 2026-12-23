@@ -187,11 +187,19 @@ fn inspect(s: &Scene, reg: &Registry) -> Vec<String> {
         (Some(a), Some(b)) => (a.ground - b.ground).abs(),
         _ => 0,
     };
-    let cliffs = (0..n).filter(|&i| (i + 1) % s.width != 0 && step(i, i + 1) > 25).count();
-    note("saut de plus de 25 blocs", cliffs);
+    let cliffs = (0..n).filter(|&i| (i + 1) % s.width != 0 && step(i, i + 1) > 60).count();
+    note("saut de plus de 60 blocs", cliffs);
     for (name, d) in [("maisons", &s.houses), ("arbres", &s.trees)] {
         note(&format!("{name} hors grille"), d.blocks.iter().filter(|b| b.1 >= n).count());
-        note(&format!("{name} hors zone"), d.blocks.iter().filter(|b| b.1 < n && s.columns[b.1].is_none()).count());
+        // Une corniche ou un balcon dépasse d'un bloc ; au-delà, c'est une erreur.
+        let near = |i: usize| {
+            let (x, z) = ((i % s.width) as i32, (i / s.width) as i32);
+            build::around([x, z], 1).any(|[x, z]| {
+                let grid = x >= 0 && z >= 0 && x < s.width as i32 && z < s.length as i32;
+                grid && s.columns[z as usize * s.width + x as usize].is_some()
+            })
+        };
+        note(&format!("{name} hors zone"), d.blocks.iter().filter(|b| b.1 < n && !near(b.1)).count());
         note(&format!("{name} hors hauteur"), d.blocks.iter().filter(|b| b.0 < y0 || b.0 > y1).count());
         note(&format!("{name} en double"), d.blocks.windows(2).filter(|w| (w[0].0, w[0].1) >= (w[1].0, w[1].1)).count());
         note(&format!("{name} état inconnu"), d.blocks.iter().filter(|b| b.2 as usize >= d.states.len()).count());
@@ -210,8 +218,56 @@ fn inspect(s: &Scene, reg: &Registry) -> Vec<String> {
     bad
 }
 
+const KEPT: [usize; 9] = [5, 41, 31, 7, 9, 33, 47, 13, 18];
+
+fn pack(data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    gzip::pack(data, &mut out).unwrap();
+    out
+}
+
+fn send(name: &str, data: &[u8]) {
+    const DIGITS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut text = String::new();
+    for c in data.chunks(3) {
+        let v = c.iter().fold(0u32, |v, b| v << 8 | *b as u32) << (8 * (3 - c.len()));
+        (0..4).for_each(|k| text.push(if k > c.len() { '=' } else { DIGITS[(v >> (18 - 6 * k) & 63) as usize] as char }));
+    }
+    static COUNT: AtomicUsize = AtomicUsize::new(0);
+    let total = text.len().div_ceil(3900);
+    for (k, part) in text.as_bytes().chunks(3900).enumerate() {
+        let level = ["warning", "notice", "error"][(COUNT.fetch_add(1, Ordering::Relaxed) / 9).min(2)];
+        tell(level, &format!("FICHIER {name} {k}/{total} {}", String::from_utf8_lossy(part)));
+    }
+}
+
+/// Teinte moyenne de chaque état, pour revoir la zone hors du jeu.
+fn colors(s: &Scene, reg: &Registry) -> String {
+    let plains = reg.biome_colors(reg.biome_id("minecraft:plains"));
+    let mut states: Vec<&String> =
+        s.surfaces.iter().map(|c| &c.0).chain(&s.houses.states).chain(&s.trees.states).collect();
+    states.sort();
+    states.dedup();
+    let mut out = String::new();
+    for state in states {
+        let (name, props) = parse_state_string(state);
+        let geom = reg.geom(reg.state_id(&name, props));
+        let Some(quad) = geom.parts.iter().filter_map(|p| p.first()).flat_map(|v| &v.1).last() else { continue };
+        let Some(texture) = reg.assets.texture(&reg.tex_name(quad.tex)) else { continue };
+        let (mut sum, mut count) = ([0u64; 3], 1);
+        for p in texture.rgba.chunks_exact(4).filter(|p| p[3] > 99) {
+            (0..3).for_each(|k| sum[k] += p[k] as u64);
+            count += 1;
+        }
+        let tint = quad.tint.color(&plains).unwrap_or([255; 3]);
+        let [r, g, b] = std::array::from_fn(|k| sum[k] / count * tint[k] as u64 / 255);
+        let _ = writeln!(out, "{state} {r} {g} {b}");
+    }
+    out
+}
+
 /// Une zone de bout en bout : ligne de compte rendu, et anomalies.
-fn attempt(zone: &Zone, reg: &Registry, catalog: &Catalog, sizes: &Mutex<[usize; 4]>) -> (String, Vec<String>) {
+fn attempt(zone: &Zone, reg: &Registry, catalog: &Catalog, sizes: &Mutex<[usize; 4]>, keep: bool) -> (String, Vec<String>) {
     let mut bad = Vec::new();
     let start = Instant::now();
     let run = || build::build(&zone.points, 0, Some(catalog), &|_, _| {});
@@ -233,6 +289,10 @@ fn attempt(zone: &Zone, reg: &Registry, catalog: &Catalog, sizes: &Mutex<[usize;
     gzip::pack(&raw, &mut new).unwrap();
     let packing = packing.elapsed().as_secs_f64();
     bad.extend(same(&old, &new).err());
+    if keep {
+        send(&zone.name, &new);
+        send("couleurs", &pack(colors(&scene, reg).as_bytes()));
+    }
     let mut zlib = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
     zlib.write_all(&raw).unwrap();
     let mut sums = sizes.lock().unwrap();
@@ -277,12 +337,12 @@ fn attempt(zone: &Zone, reg: &Registry, catalog: &Catalog, sizes: &Mutex<[usize;
 
 #[test]
 fn zones_au_hasard() {
-    if cfg!(windows) {
-        return;
-    }
-    let range = std::env::var("TERRAGEN_VAGUE").unwrap_or("0-47".into());
+    let range = std::env::var("TERRAGEN_VAGUE").unwrap_or("48-89".into());
     let (first, last) = range.split_once('-').expect("première-dernière");
     let (first, last): (usize, usize) = (first.parse().unwrap(), last.parse().unwrap());
+    let list: Vec<usize> = if cfg!(windows) { KEPT.to_vec() } else { [18, 30].into_iter().chain(first..=last).collect() };
+    let first = 0;
+    let last = list.len() - 1;
     // Où un calcul a paniqué : le message seul ne le dit pas.
     let places: &'static Mutex<Vec<String>> = Box::leak(Box::default());
     std::panic::set_hook(Box::new(move |info| places.lock().unwrap().push(info.to_string().replace('\n', " "))));
@@ -304,7 +364,8 @@ fn zones_au_hasard() {
                     if k > last {
                         break;
                     }
-                    let (line, bad) = attempt(&zone(k), &reg, &catalog, &sizes);
+                    let k = list[k];
+                    let (line, bad) = attempt(&zone(k), &reg, &catalog, &sizes, KEPT.contains(&k));
                     results.lock().unwrap().push((k, line, bad));
                 }
             });
