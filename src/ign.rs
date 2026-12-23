@@ -418,6 +418,17 @@ mod tests {
     }
 
     #[test]
+    fn openstreetmap_est_decoupe_sans_trou() {
+        let small = Bounds { lon0: 2.33, lat0: 48.88, lon1: 2.35, lat1: 48.89 };
+        assert_eq!(tiles(small).len(), 1);
+        let large = Bounds { lon0: 2.30, lat0: 48.85, lon1: 2.40, lat1: 48.92 };
+        let all = tiles(large);
+        assert_eq!(all.len(), 4 * 3);
+        assert!((all[0].lon0 - large.lon0).abs() < 1e-9 && (all[11].lat1 - large.lat1).abs() < 1e-9);
+        assert!((all[0].lon1 - all[1].lon0).abs() < 1e-9);
+    }
+
+    #[test]
     fn les_morceaux_couvrent_toute_l_image() {
         assert_eq!(parts(800, 600), [Part { x: 0, y: 0, w: 800, h: 600 }]);
         let all = parts(2 * TILE + 5, TILE + 1);

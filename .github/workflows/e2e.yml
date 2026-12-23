@@ -1,11 +1,11 @@
-# TEMPORAIRE (7) : compare les générations réelles avant et après.
+# TEMPORAIRE (8)
 name: e2e
 on:
   push:
     branches: ['arena/71023a5d-terragen']
     paths: ['.github/workflows/e2e.yml']
 jobs:
-  e2e:
+  grande:
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     env:
@@ -14,43 +14,43 @@ jobs:
     steps:
       - uses: actions/checkout@v5
         with: { fetch-depth: 0 }
-      - name: Compile avant, témoin et après
+      - name: Pagination WFS
         shell: bash
         run: |
-          git worktree add ../base 3097aa1
-          (cd ../base && cargo build --release && cp target/release/terragen /tmp/avant)
+          python3 - <<'PY'
+          import json, urllib.request
+          base = ("https://data.geopf.fr/wfs/ows?SERVICE=WFS&VERSION=2.0.0&REQUEST=GetFeature&OUTPUTFORMAT=application/json"
+                  "&SRSNAME=EPSG:4326&COUNT=5000&TYPENAMES=CADASTRALPARCELS.PARCELLAIRE_EXPRESS:batiment"
+                  "&BBOX=48.855,2.33,48.875,2.37,urn:ogc:def:crs:EPSG::4326")
+          ids, pages = [], []
+          for page in range(20):
+              url = base + (f"&STARTINDEX={page*5000}" if page else "")
+              f = json.load(urllib.request.urlopen(url, timeout=180))["features"]
+              pages.append(len(f)); ids += [x["id"] for x in f]
+              if len(f) < 5000: break
+          print(f"::notice::pagination WFS pages {pages}, {len(ids)} objets, {len(set(ids))} distincts")
+          PY
+      - name: Grande zone, avant et après optimisations
+        shell: bash
+        run: |
+          git worktree add ../ref $(git log --format=%H --grep="Corrige le type des tailles" -1)
+          (cd ../ref && cargo build --release && cp target/release/terragen /tmp/ref)
           cargo build --release && cp target/release/terragen /tmp/apres
-          # témoin : tout le nouveau code, mais l'ancienne projection inverse
-          sed -i 's/if let Some(\[lon, lat\]) = inverse(x, z)/if let Some([lon, lat]) = inverse(x, z).filter(|_| false)/' src/projection.rs
-          cargo build --release && cp target/release/terragen /tmp/temoin
-          git checkout src/projection.rs
           cargo test --release --test minecraft -- --ignored
-      - name: Montmartre
-        shell: bash
-        run: |
-          Z="48.8862,2.3385 48.8862,2.3405 48.8874,2.3405 48.8874,2.3385"
-          run() {
-            /usr/bin/time -f "%es %Us %MkB" -o t.txt /tmp/$1 gen /tmp/$2.schem $Z 2>&1 >out.txt \
-              | while IFS= read -r l; do echo "$(date +%s.%N) $l"; done > log.txt
-          }
-          # premier passage : remplit le cache
-          for v in avant temoin apres; do run $v $v; done
-          for v in avant temoin apres avant temoin apres; do
-            run $v ${v}2
-            echo "::notice::$v $(cat t.txt | tail -1) | $(python3 tools/etapes.py < log.txt)"
-          done
-          for p in "avant avant2" "avant2 temoin2" "temoin2 apres2" "avant2 apres2"; do
-            set -- $p
-            echo "::notice::$1 / $2 : $(python3 tools/cmp_schem.py /tmp/$1.schem /tmp/$2.schem)"
-          done
-      - name: Grande zone
-        shell: bash
-        run: |
           Z="48.4440,2.7340 48.4440,2.7600 48.4600,2.7600 48.4600,2.7340"
-          for pass in 1 2; do
-            /usr/bin/time -f "%es %MkB" -o t.txt /tmp/apres gen /tmp/grand.schem $Z 2>&1 >out.txt \
-              | while IFS= read -r l; do echo "$(date +%s.%N) $l"; done > log.txt
-            echo "::notice::grande zone passage $pass : $(tail -1 t.txt) $(grep -oE '[0-9]+ bâtiments, [0-9]+ arbres.*' out.txt) | $(python3 tools/etapes.py < log.txt)"
+          for v in ref apres ref apres; do
+            /usr/bin/time -f "%es %MkB" -o t.txt /tmp/$v gen /tmp/$v.schem $Z > out.txt 2>&1 || { echo "::error::$v $(tail -c 500 out.txt | tr '\n' ' ')"; exit 1; }
+            echo "::notice::$v grande zone $(tail -1 t.txt) $(grep -E 'répond|indisponibles' out.txt | tr '\n' ' ')"
           done
-      - name: Exemples
-        run: cargo check --release --examples
+          echo "::notice::grande zone : $(python3 tools/cmp_schem.py /tmp/ref.schem /tmp/apres.schem)"
+      - name: Commandes de la release
+        shell: bash
+        run: |
+          cargo test --release --workspace 2>&1 | awk '/^test result/ { ok += $4; ko += $6 } END { print "::notice::release : " ok + 0 " tests réussis, " ko + 0 " échoués" }'
+          cargo check --release --examples
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+      - run: cargo test --workspace --lib --tests
+      - run: echo "::notice::Windows compile et teste"
