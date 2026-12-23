@@ -492,6 +492,7 @@ impl Album {
             let [surface, soil] = land.get()?.as_ref().ok()?;
             Some(horizon.get_or_init(|| Horizon::new(surface, soil)))
         };
+        let gate = par::Gate::new(par::threads());
         let steps: [AtomicUsize; 4] = std::array::from_fn(|_| AtomicUsize::new(0));
         let pass = |k: usize| steps[k].fetch_add(1, Ordering::Relaxed);
         let look = |f: &Value| -> std::result::Result<Sight, &'static str> {
@@ -503,10 +504,13 @@ impl Album {
             let file = trace::time("photos : lecture ou téléchargement", || net::fetch(url, Kind::Image));
             let file = file.map_err(|_| LOST)?;
             pass(0);
-            let image = trace::time("photos : décodage", || image::load_from_memory(&file));
-            let image = image.map_err(|_| "illisibles")?.to_rgb8();
-            pass(1);
-            let roofs = trace::time("photos : ligne de toits", || skyline(&image));
+            // Une vue ouverte est lourde : pas plus à la fois que de cœurs pour la lire.
+            let roofs = gate.pass(|| {
+                let image = trace::time("photos : décodage", || image::load_from_memory(&file));
+                let image = image.map_err(|_| "illisibles")?.to_rgb8();
+                pass(1);
+                Ok(trace::time("photos : ligne de toits", || skyline(&image)))
+            })?;
             Ok(Sight { file, roofs, place: frame.flat([lon, lat]), heading })
         };
         let settle = |s: Sight, horizon: &Horizon| -> std::result::Result<Shot, &'static str> {
@@ -543,7 +547,7 @@ impl Album {
                 if let Some(horizon) = ready() {
                     for (k, sight) in waiting.drain(..) {
                         job::check();
-                        out.push((k, settle(sight, horizon)));
+                        out.push((k, gate.pass(|| settle(sight, horizon))));
                         tell();
                     }
                 } else if !left {

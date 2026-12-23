@@ -313,10 +313,12 @@ fn maps(b: Bounds) -> Map {
             warnings,
         };
     }
-    let roads = ign::buildings("BDTOPO_V3:troncon_de_route", b).unwrap_or_else(|_| {
-        warnings.push("La BD TOPO ne donne pas les routes non plus : aucune voie n'est tracée.".to_string());
-        Vec::new()
+    let roads = ign::buildings("BDTOPO_V3:troncon_de_route", b);
+    warnings.push(match &roads {
+        Ok(_) => "OpenStreetMap ne répond pas : routes prises dans la BD TOPO, sans leur revêtement.".to_string(),
+        Err(_) => "Ni OpenStreetMap ni la BD TOPO ne répondent : aucune voie n'est tracée.".to_string(),
     });
+    let roads = roads.unwrap_or_default();
     let ways = roads.into_iter().filter_map(|r| {
         if r.props["position_par_rapport_au_sol"].as_str().is_some_and(|p| p != "0") {
             return None;
@@ -341,7 +343,6 @@ fn maps(b: Bounds) -> Map {
             planned: false,
         })
     });
-    warnings.push("OpenStreetMap ne répond pas : routes prises dans la BD TOPO, sans leur revêtement.".into());
     Map { ways: ways.collect(), walls, trees: vec![], crossings: vec![], lawns: vec![], strips: vec![], plan, warnings }
 }
 
