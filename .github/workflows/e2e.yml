@@ -1,4 +1,4 @@
-# TEMPORAIRE (2) : compare les générations réelles avant et après.
+# TEMPORAIRE (3) : compare les générations réelles avant et après.
 name: e2e
 on:
   push:
@@ -12,26 +12,34 @@ jobs:
       CARGO_PROFILE_RELEASE_LTO: "off"
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with: { fetch-depth: 0 }
-      - name: Compile avant et après
+      - name: Compile avant, témoin et après
+        shell: bash
         run: |
           git worktree add ../base 3097aa1
           (cd ../base && cargo build --release && cp target/release/terragen /tmp/avant)
           cargo build --release && cp target/release/terragen /tmp/apres
-          cargo test --release --test minecraft -- --ignored > jar.txt 2>&1 || { echo "::error::$(grep -v Compiling jar.txt | grep -E -A4 'panicked|^error' | tr '\n' ' ' | head -c 900)"; ls -la ~/.cache/terragen | head; }
+          # témoin : tout le nouveau code, mais l'ancienne projection inverse
+          sed -i 's/if let Some(\[lon, lat\]) = inverse(x, z)/if let Some([lon, lat]) = inverse(x, z).filter(|_| false)/' src/projection.rs
+          cargo build --release && cp target/release/terragen /tmp/temoin
+          git checkout src/projection.rs
+          cargo test --release --test minecraft -- --ignored
       - name: Montmartre
+        shell: bash
         run: |
           Z="48.8862,2.3385 48.8862,2.3405 48.8874,2.3405 48.8874,2.3385"
-          for v in avant apres avant apres; do
-            /usr/bin/time -f "%es %MkB" -o t.txt /tmp/$v gen /tmp/$v.schem $Z > log.txt 2>&1 || { echo "::error::$v $(tail -c 600 log.txt | tr '\n' ' ')"; exit 1; }
-            echo "::notice::$v Montmartre $(cat t.txt) $(tail -n 8 log.txt | grep -E 'bâtiments,|répond|indisponibles' | tr '\n' ' ')"
+          run() {
+            /usr/bin/time -f "%es %Us %MkB" -o t.txt /tmp/$1 gen /tmp/$2.schem $Z 2>&1 >out.txt \
+              | while IFS= read -r l; do echo "$(date +%s.%N) $l"; done > log.txt
+          }
+          # premier passage : remplit le cache
+          for v in avant temoin apres; do run $v $v; done
+          for v in avant temoin apres avant temoin apres; do
+            run $v ${v}2
+            echo "::notice::$v $(cat t.txt | tail -1) | $(python3 tools/etapes.py < log.txt)"
           done
-          echo "::notice::$(python3 tools/cmp_schem.py /tmp/avant.schem /tmp/apres.schem)"
-      - name: Grande zone
-        run: |
-          Z="48.4440,2.7340 48.4440,2.7600 48.4600,2.7600 48.4600,2.7340"
-          /usr/bin/time -f "%es %MkB" -o t.txt /tmp/apres gen /tmp/grand.schem $Z > log.txt 2>&1 || { echo "::error::grande zone $(cat t.txt) $(tail -c 900 log.txt | tr '\n' ' ')"; exit 1; }
-          echo "::notice::grande zone $(cat t.txt) $(grep -E 'bâtiments,|répond|indisponibles|datapack' log.txt | tr '\n' ' ')"
-          # minutage des étapes
-          echo "::notice::etapes $(cut -d: -f1 log.txt | uniq -c | tr '\n' ';' | head -c 900)"
+          for p in "avant avant2" "avant2 temoin2" "temoin2 apres2" "avant2 apres2"; do
+            set -- $p
+            echo "::notice::$1 / $2 : $(python3 tools/cmp_schem.py /tmp/$1.schem /tmp/$2.schem)"
+          done
