@@ -7,8 +7,8 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{RecvTimeoutError, channel};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::channel;
 use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -48,6 +48,17 @@ fn rule(host: &str) -> (usize, Duration) {
     (parallel, Duration::from_secs(seconds))
 }
 
+/// Quota mesuré d'un serveur : départs d'affilée, puis par seconde. Au-delà, il impose trente secondes de pause.
+fn quota(host: &str) -> Option<(f64, f64)> {
+    (host == "panoramax.openstreetmap.fr").then_some((58., 1.))
+}
+
+/// Silence au bout duquel une demande est envoyée une seconde fois. L'IGN répond en quelques secondes, mais laisse
+/// parfois une image deux minutes sans réponse alors que les autres arrivent.
+fn silence(host: &str) -> Option<Duration> {
+    (host == "data.geopf.fr").then_some(Duration::from_secs(12))
+}
+
 /// Rythme accepté par un serveur : ralenti à chaque refus, repris peu à peu.
 struct Host {
     busy: usize,
@@ -60,14 +71,13 @@ struct Host {
     slowed: Option<Instant>,
     refusals: u32,
     good: usize,
-    /// Demandes acceptées depuis la dernière pause, et son début.
-    passed: usize,
-    since: Instant,
+    /// Départs encore permis par le quota, à la date de `filled`.
+    stock: f64,
+    filled: Instant,
 }
 
 static HOSTS: LazyLock<Mutex<HashMap<String, Host>>> = LazyLock::new(Mutex::default);
 static FREED: Condvar = Condvar::new();
-static QUOTA: AtomicU64 = AtomicU64::new(0);
 
 impl Host {
     fn new(most: usize) -> Host {
@@ -80,15 +90,31 @@ impl Host {
             slowed: None,
             refusals: 0,
             good: 0,
-            passed: 0,
-            since: Instant::now(),
+            stock: f64::MAX,
+            filled: Instant::now(),
         }
+    }
+
+    /// Prend une place, ou rend l'attente avant de réessayer.
+    fn admit(&mut self, quota: Option<(f64, f64)>, now: Instant) -> std::result::Result<(), Duration> {
+        let mut wait = self.next.saturating_duration_since(now);
+        if let Some((burst, rate)) = quota {
+            self.stock = (self.stock + now.saturating_duration_since(self.filled).as_secs_f64() * rate).min(burst);
+            self.filled = now;
+            wait = wait.max(Duration::from_secs_f64((1. - self.stock).max(0.) / rate));
+        }
+        if self.busy >= self.limit || wait > Duration::ZERO {
+            return Err(wait);
+        }
+        self.busy += 1;
+        self.stock -= 1.;
+        self.next = now + self.gap;
+        Ok(())
     }
 
     fn accept(&mut self) {
         self.refusals = 0;
         self.good += 1;
-        self.passed += 1;
         self.gap = if self.gap < Duration::from_millis(20) { Duration::ZERO } else { self.gap.mul_f64(0.95) };
         if self.good >= 4 * self.limit {
             self.good = 0;
@@ -101,14 +127,8 @@ impl Host {
         self.good = 0;
         if self.slowed.is_none_or(|t| sent > t) {
             self.slowed = Some(now);
-            trace::record(
-                &format!("quota {:03} : {} acceptées en {:.1} s", QUOTA.fetch_add(1, Ordering::Relaxed), self.passed, (now - self.since).as_secs_f64()),
-                0.,
-                0,
-                false,
-            );
-            self.passed = 0;
-            self.since = now;
+            self.stock = 0.;
+            self.filled = now;
             self.refusals += 1;
             self.limit = self.limit.div_ceil(2);
             self.gap = (self.gap * 2).clamp(Duration::from_millis(100), Duration::from_secs(2));
@@ -130,21 +150,26 @@ impl Drop for Slot {
     }
 }
 
+fn admit(hosts: &mut HashMap<String, Host>, host: &str) -> std::result::Result<Slot, Duration> {
+    let h = hosts.entry(host.to_string()).or_insert_with(|| Host::new(rule(host).0));
+    h.admit(quota(host), Instant::now()).map(|()| Slot(host.to_string()))
+}
+
 fn enter(host: &str) -> Slot {
     loop {
         job::check();
         let mut hosts = lock(&HOSTS);
-        let h = hosts.entry(host.to_string()).or_insert_with(|| Host::new(rule(host).0));
-        let now = Instant::now();
-        if h.busy < h.limit && now >= h.next {
-            h.busy += 1;
-            h.next = now + h.gap;
-            return Slot(host.to_string());
+        match admit(&mut hosts, host) {
+            Ok(slot) => return slot,
+            Err(wait) => {
+                let wait = wait.clamp(Duration::from_millis(5), Duration::from_millis(100));
+                let _ = FREED.wait_timeout(hosts, wait);
+            }
         }
-        let wait = h.next.saturating_duration_since(now).clamp(Duration::from_millis(5), Duration::from_millis(100));
-        let _ = FREED.wait_timeout(hosts, wait);
     }
 }
+
+const BROKEN: &str = "réponse coupée";
 
 struct Answer {
     status: u16,
@@ -152,7 +177,14 @@ struct Answer {
     body: Vec<u8>,
 }
 
-fn exchange(url: &str, form: Option<&str>, wait: Duration, token: Option<&job::Token>) -> std::result::Result<Answer, String> {
+/// `taken` : une demande jumelle a déjà commencé à recevoir la réponse.
+fn exchange(
+    url: &str,
+    form: Option<&str>,
+    wait: Duration,
+    token: Option<&job::Token>,
+    taken: &AtomicBool,
+) -> std::result::Result<Answer, String> {
     let source = trace::source(url);
     let start = Instant::now();
     let sent = match form {
@@ -179,6 +211,10 @@ fn exchange(url: &str, form: Option<&str>, wait: Duration, token: Option<&job::T
         Some(p) => format!("attente {source} (HTTP {status}, pause {} s)", p.as_secs()),
         None => format!("attente {source} (HTTP {status})"),
     };
+    if good && taken.swap(true, Ordering::Relaxed) {
+        trace::record(&format!("{name} (devancée)"), took, 0, true);
+        return Err("devancée".into());
+    }
     trace::record(&name, took, 0, good);
     let start = Instant::now();
     let mut body = Vec::with_capacity(header("content-length").unwrap_or(0).min(MAX_BODY) as usize);
@@ -198,25 +234,58 @@ fn exchange(url: &str, form: Option<&str>, wait: Duration, token: Option<&job::T
     if good {
         trace::record(&format!("corps {source}"), start.elapsed().as_secs_f64(), body.len(), read.is_ok());
     }
-    read.map(|()| Answer { status, pause, body })
+    match read {
+        Err(e) if good => Err(format!("{BROKEN} : {e}")),
+        read => read.map(|()| Answer { status, pause, body }),
+    }
 }
 
 /// Une demande, sans reprise. Elle se fait dans un fil à part : une annulation n'attend pas la réponse du serveur,
-/// et ce fil s'arrête de lui-même sans rien écrire.
-fn send(url: &str, form: Option<&str>, slot: Slot) -> std::result::Result<Answer, String> {
-    let wait = rule(&slot.0).1;
+/// et ce fil s'arrête de lui-même sans rien écrire. Après `silence`, une seconde demande identique part si le serveur
+/// a une place libre ; la première qui répond l'emporte.
+fn send(url: &str, form: Option<&str>, slot: Slot, silence: Option<Duration>) -> std::result::Result<Answer, String> {
+    let (host, wait) = (slot.0.clone(), rule(&slot.0).1);
     let (tx, rx) = channel();
-    let (url, form, token) = (url.to_string(), form.map(str::to_string), job::current());
-    std::thread::spawn(move || {
-        let answer = exchange(&url, form.as_deref(), wait, token.as_ref());
-        drop(slot);
-        let _ = tx.send(answer);
-    });
+    let taken = Arc::new(AtomicBool::new(false));
+    let start = |slot: Slot| {
+        let (url, form, token) = (url.to_string(), form.map(str::to_string), job::current());
+        let (tx, taken) = (tx.clone(), taken.clone());
+        std::thread::spawn(move || {
+            let answer = exchange(&url, form.as_deref(), wait, token.as_ref(), &taken);
+            drop(slot);
+            let _ = tx.send(answer);
+        })
+    };
+    let (began, mut second) = (Instant::now(), silence);
+    let mut asked = vec![start(slot)];
+    let mut answered = 0;
     loop {
         match rx.recv_timeout(Duration::from_millis(50)) {
-            Ok(answer) => return answer,
-            Err(RecvTimeoutError::Timeout) => job::check(),
-            Err(RecvTimeoutError::Disconnected) => return Err("téléchargement interrompu".into()),
+            Ok(answer) => {
+                answered += 1;
+                // Un refus n'arrête pas l'autre demande ; une réponse commencée, elle, l'a déjà écartée.
+                let last = match &answer {
+                    Ok(a) => a.status == 200,
+                    Err(e) => e.starts_with(BROKEN),
+                };
+                if last || answered == asked.len() {
+                    return answer;
+                }
+            }
+            Err(_) => {
+                job::check();
+                // Relu une fois : la réponse peut être arrivée juste avant la fin du fil.
+                if asked.iter().all(|t| t.is_finished()) {
+                    return rx.try_recv().unwrap_or_else(|_| Err("téléchargement interrompu".into()));
+                }
+            }
+        }
+        if second.is_some_and(|s| began.elapsed() >= s) && !taken.load(Ordering::Relaxed) {
+            let slot = admit(&mut lock(&HOSTS), &host);
+            if let Ok(slot) = slot {
+                asked.push(start(slot));
+                second = None;
+            }
         }
     }
 }
@@ -259,7 +328,7 @@ fn transfer(url: &str, form: Option<&str>, kind: Kind) -> Result<Vec<u8>> {
     loop {
         let slot = enter(host);
         let sent = Instant::now();
-        let error = match send(url, form, slot) {
+        let error = match send(url, form, slot, silence(host)) {
             Ok(a) if a.status == 200 => match kind.check(&a.body) {
                 Ok(()) => {
                     lock(&HOSTS).get_mut(host).into_iter().for_each(Host::accept);
@@ -302,7 +371,7 @@ pub fn download(url: &str, kind: Kind) -> Result<Vec<u8>> {
 pub fn post(url: &str, data: &str) -> Result<Vec<u8>> {
     let (host, slot) = (host_of(url), enter(host_of(url)));
     let sent = Instant::now();
-    let a = send(url, Some(data), slot)?;
+    let a = send(url, Some(data), slot, None)?;
     match a.status {
         200 => {
             lock(&HOSTS).get_mut(host).into_iter().for_each(Host::accept);
@@ -417,18 +486,22 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
 
     /// Petit serveur local ; `answer` reçoit le numéro de la demande et rend l'en-tête et le corps.
-    fn serve(answer: impl Fn(usize) -> (String, Vec<u8>) + Send + 'static) -> (String, Arc<AtomicUsize>) {
+    fn serve(answer: impl Fn(usize) -> (String, Vec<u8>) + Send + Sync + 'static) -> (String, Arc<AtomicUsize>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let count = Arc::new(AtomicUsize::new(0));
-        let seen = count.clone();
+        let (seen, answer) = (count.clone(), Arc::new(answer));
         std::thread::spawn(move || {
             for mut stream in listener.incoming().flatten() {
-                let mut head = [0; 4096];
-                let _ = stream.read(&mut head);
-                let (line, body) = answer(seen.fetch_add(1, Ordering::SeqCst));
-                let _ = write!(stream, "HTTP/1.1 {line}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
-                let _ = stream.write_all(&body);
+                let (seen, answer) = (seen.clone(), answer.clone());
+                std::thread::spawn(move || {
+                    let mut head = [0; 4096];
+                    let _ = stream.read(&mut head);
+                    let (line, body) = answer(seen.fetch_add(1, Ordering::SeqCst));
+                    let head = format!("Content-Length: {}\r\nConnection: close", body.len());
+                    let _ = write!(stream, "HTTP/1.1 {line}\r\n{head}\r\n\r\n");
+                    let _ = stream.write_all(&body);
+                });
             }
         });
         (url, count)
@@ -479,6 +552,44 @@ mod tests {
         assert!(matches!(job::run(token, || fetch(&key, Kind::Any)), job::Outcome::Cancelled));
         assert!(start.elapsed() < Duration::from_secs(2));
         assert!(!place(&key).exists());
+    }
+
+    /// Une demande restée muette est doublée une seule fois, et la première réponse suffit.
+    #[test]
+    fn une_demande_muette_est_doublee() {
+        let (url, count) = serve(|k| {
+            std::thread::sleep(Duration::from_millis(if k == 0 { 3000 } else { 0 }));
+            ("200 OK".into(), vec![k as u8])
+        });
+        let ask = |silence| send(&url, None, enter(host_of(&url)), silence).unwrap().body;
+        let start = Instant::now();
+        assert_eq!(ask(Some(Duration::from_millis(200))), [1]);
+        assert!(start.elapsed() < Duration::from_secs(2));
+        // Une réponse rapide n'est pas doublée.
+        assert_eq!(ask(Some(Duration::from_millis(500))), [2]);
+        assert_eq!(count.load(Ordering::SeqCst), 3);
+    }
+
+    /// Un refus de la première demande n'efface pas la réponse de la seconde.
+    #[test]
+    fn la_seconde_demande_rattrape_un_echec() {
+        let (url, _) = serve(|k| {
+            std::thread::sleep(Duration::from_millis(600));
+            (if k == 0 { "500 Internal Server Error" } else { "200 OK" }.into(), vec![k as u8])
+        });
+        assert_eq!(send(&url, None, enter(host_of(&url)), Some(Duration::from_millis(200))).unwrap().body, [1]);
+    }
+
+    #[test]
+    fn le_quota_se_respecte_sans_refus() {
+        let (mut h, start) = (Host::new(usize::MAX), Instant::now());
+        let mut left = |ms: u64| {
+            let now = start + Duration::from_millis(ms);
+            (0..100).filter(|_| h.admit(Some((5., 2.)), now).is_ok()).count()
+        };
+        assert_eq!([left(0), left(400), left(1100), left(60_000)], [5, 0, 2, 5]);
+        h.refuse(start, start + Duration::from_secs(60), None);
+        assert_eq!(h.stock, 0.);
     }
 
     #[test]

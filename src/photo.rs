@@ -2,6 +2,7 @@
 //! ligne de toits à celle du LiDAR, puis redressées sur chaque mur.
 
 use crate::ign::{self, Bounds, Raster};
+use crate::job::{CancelOnDrop, Outcome, Token};
 use crate::net::{self, Kind};
 use crate::palette::{Lab, from_srgb};
 use crate::{Result, job, par, trace};
@@ -10,7 +11,9 @@ use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::f64::consts::{PI, TAU};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::thread::JoinHandle;
+use std::time::Duration;
 
 /// Pixels par bloc d'une façade redressée.
 const PX: usize = 8;
@@ -393,21 +396,78 @@ fn locked<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-impl Album {
-    /// Télécharge et recale les photos ; `None` s'il n'y en a pas dans le secteur.
-    /// Seules comptent celles que `useful` accepte, d'après leur position.
-    pub fn open(
-        zone: Bounds,
-        useful: &dyn Fn([f64; 2]) -> bool,
-        progress: Tally,
-    ) -> Result<Option<Self>> {
+/// Photo lue mais pas encore recalée.
+struct Sight {
+    file: Vec<u8>,
+    roofs: Vec<f64>,
+    place: [f64; 2],
+    heading: f64,
+}
+
+type Found = HashMap<String, Value>;
+type Task<T> = JoinHandle<Outcome<T>>;
+
+fn apart<T: Send + 'static>(token: Token, work: impl FnOnce() -> Result<T> + Send + 'static) -> Task<T> {
+    std::thread::spawn(move || job::run(token, work))
+}
+
+fn collect<T>(task: Task<T>) -> Result<T> {
+    match task.join() {
+        Ok(Outcome::Completed(value)) => Ok(value),
+        Ok(Outcome::Failed(e)) => Err(e.into()),
+        _ => {
+            job::check();
+            Err("interrompu".into())
+        }
+    }
+}
+
+/// Recherche des photos et relief de leurs abords, lancés avant même que les bâtiments soient placés.
+/// Tout s'arrête si on l'abandonne.
+pub struct Early {
+    frame: Frame,
+    wide: Bounds,
+    /// Photos du secteur ; s'il y en a, le relief qui servira à les recaler : dessus de tout, puis sol.
+    found: Task<(Found, Option<Task<[Raster; 2]>>)>,
+    stop: CancelOnDrop,
+}
+
+impl Early {
+    pub fn start(zone: Bounds) -> Early {
         let lat = (zone.lat0 + zone.lat1) / 2.;
         let frame = Frame { lon: (zone.lon0 + zone.lon1) / 2., lat, kx: 111_320. * lat.to_radians().cos() };
         let grow = |m: f64| {
             let (dx, dy) = (m / frame.kx, m / Frame::KY);
             Bounds { lon0: zone.lon0 - dx, lat0: zone.lat0 - dy, lon1: zone.lon1 + dx, lat1: zone.lat1 + dy }
         };
-        let found = trace::time("photos : recherche", || search(grow(20.)))?;
+        let (near, wide) = (grow(20.), grow(REACH + 25.));
+        let stop = CancelOnDrop(Token::child());
+        let token = stop.0.clone();
+        let found = apart(stop.0.clone(), move || {
+            let found = trace::time("photos : recherche", || search(near))?;
+            let lidar = move || -> Result<[Raster; 2]> {
+                trace::time("photos : LiDAR élargi", || {
+                    std::thread::scope(|s| {
+                        let a = par::spawn(s, || ign::lidar("MNS", wide).map_err(|e| e.to_string()));
+                        let b = par::spawn(s, || ign::lidar("MNT", wide).map_err(|e| e.to_string()));
+                        let (a, b) = (par::join(a), par::join(b));
+                        Ok([a?, b?])
+                    })
+                })
+            };
+            let relief = (!found.is_empty()).then(|| apart(token, lidar));
+            Ok((found, relief))
+        });
+        Early { frame, wide, found, stop }
+    }
+}
+
+impl Album {
+    /// Télécharge et recale les photos ; `None` s'il n'y en a pas dans le secteur.
+    /// Seules comptent celles que `useful` accepte, d'après leur position.
+    pub fn open(early: Early, useful: &dyn Fn([f64; 2]) -> bool, progress: Tally) -> Result<Option<Self>> {
+        let Early { frame, wide, found, stop: _stop } = early;
+        let (found, relief) = collect(found)?;
         // Une photo tous les quelques mètres suffit, mais on garde plusieurs passages : pluie, nuit, arbres.
         let mut ids: Vec<&String> = found.keys().collect();
         ids.sort();
@@ -424,25 +484,17 @@ impl Album {
         }
         let mut list: Vec<_> = kept.into_iter().collect();
         list.sort_by_key(|(k, _)| *k);
-        if list.is_empty() {
-            return Ok(None);
-        }
-        let wide = grow(REACH + 25.);
-        let (mns, mnt) = trace::time("photos : LiDAR élargi", || {
-            std::thread::scope(|s| {
-                let a = par::spawn(s, || ign::lidar("MNS", wide).map_err(|e| e.to_string()));
-                let b = par::spawn(s, || ign::lidar("MNT", wide).map_err(|e| e.to_string()));
-                (par::join(a), par::join(b))
-            })
-        });
-        let (mns, mnt) = (mns?, mnt?);
-        let (surface, soil) =
-            trace::time("photos : grilles", || (Relief::new(&mns, &frame, wide), Relief::new(&mnt, &frame, wide)));
+        let Some(relief) = relief.filter(|_| !list.is_empty()) else { return Ok(None) };
 
-        let horizon = Horizon::new(&surface, &soil);
+        let land: OnceLock<std::result::Result<[Relief; 2], String>> = OnceLock::new();
+        let horizon: OnceLock<Horizon> = OnceLock::new();
+        let ready = || {
+            let [surface, soil] = land.get()?.as_ref().ok()?;
+            Some(horizon.get_or_init(|| Horizon::new(surface, soil)))
+        };
         let steps: [AtomicUsize; 4] = std::array::from_fn(|_| AtomicUsize::new(0));
         let pass = |k: usize| steps[k].fetch_add(1, Ordering::Relaxed);
-        let load = |f: &Value| -> std::result::Result<Shot, &'static str> {
+        let look = |f: &Value| -> std::result::Result<Sight, &'static str> {
             const NO_DATA: &str = "sans position ni cap";
             let c = &f["geometry"]["coordinates"];
             let known = (c[0].as_f64(), c[1].as_f64(), f["properties"]["view:azimuth"].as_f64());
@@ -454,16 +506,19 @@ impl Album {
             let image = trace::time("photos : décodage", || image::load_from_memory(&file));
             let image = image.map_err(|_| "illisibles")?.to_rgb8();
             pass(1);
-            let seen = trace::time("photos : ligne de toits", || skyline(&image));
-            let found = trace::time("photos : recalage", || align(&seen, frame.flat([lon, lat]), heading, &horizon));
+            let roofs = trace::time("photos : ligne de toits", || skyline(&image));
+            Ok(Sight { file, roofs, place: frame.flat([lon, lat]), heading })
+        };
+        let settle = |s: Sight, horizon: &Horizon| -> std::result::Result<Shot, &'static str> {
+            let found = trace::time("photos : recalage", || align(&s.roofs, s.place, s.heading, horizon));
             let (at, yaw, error) = found.ok_or("hors du LiDAR")?;
-            let eye = soil.at(at[0], at[1]).ok_or("hors du LiDAR")? + EYE;
+            let eye = horizon.soil.at(at[0], at[1]).ok_or("hors du LiDAR")? + EYE;
             pass(2);
             if error >= 7. {
                 return Err("au recalage incertain, écartées");
             }
             pass(3);
-            Ok(Shot { file, at, eye, yaw: yaw.to_radians(), error })
+            Ok(Shot { file: s.file, at, eye, yaw: yaw.to_radians(), error })
         };
         // Une file par serveur : le plus lent ne retient pas les photos des autres.
         let mut queues: BTreeMap<&str, (AtomicUsize, Vec<usize>)> = BTreeMap::new();
@@ -471,25 +526,70 @@ impl Album {
             queues.entry(net::host_of(f["assets"]["sd"]["href"].as_str().unwrap_or(""))).or_default().1.push(k);
         }
         let (done, lost) = (AtomicUsize::new(0), AtomicUsize::new(0));
-        let mut shots: Vec<(usize, std::result::Result<Shot, &str>)> = std::thread::scope(|s| {
-            let work = |(next, queue): &(AtomicUsize, Vec<usize>)| {
-                let mut out = Vec::new();
-                loop {
-                    job::check();
-                    let Some(&k) = queue.get(next.fetch_add(1, Ordering::Relaxed)) else { break };
-                    let shot = load(list[k].1);
-                    lost.fetch_add(shot.as_ref().is_err_and(|e| *e == LOST) as usize, Ordering::Relaxed);
-                    out.push((k, shot));
-                    let k = done.fetch_add(1, Ordering::Relaxed) + 1;
-                    progress(k, list.len(), steps[3].load(Ordering::Relaxed), lost.load(Ordering::Relaxed));
+        let tell = || {
+            let count = |n: &AtomicUsize| n.load(Ordering::Relaxed);
+            progress(count(&done), list.len(), count(&steps[3]), count(&lost));
+        };
+        let work = |(next, queue): &(AtomicUsize, Vec<usize>)| {
+            let mut out = Vec::new();
+            // Photos déjà lues, que le relief n'a pas encore permis de recaler.
+            let mut waiting: Vec<(usize, Sight)> = Vec::new();
+            let mut left = true;
+            while left || !waiting.is_empty() {
+                job::check();
+                if land.get().is_some_and(|l| l.is_err()) {
+                    break;
                 }
-                out
-            };
+                if let Some(horizon) = ready() {
+                    for (k, sight) in waiting.drain(..) {
+                        job::check();
+                        out.push((k, settle(sight, horizon)));
+                        tell();
+                    }
+                } else if !left {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                let k = if left { queue.get(next.fetch_add(1, Ordering::Relaxed)) } else { None };
+                let Some(&k) = k else {
+                    left = false;
+                    continue;
+                };
+                match look(list[k].1) {
+                    Ok(sight) => waiting.push((k, sight)),
+                    Err(why) => {
+                        lost.fetch_add((why == LOST) as usize, Ordering::Relaxed);
+                        out.push((k, Err(why)));
+                    }
+                }
+                done.fetch_add(1, Ordering::Relaxed);
+                tell();
+            }
+            out
+        };
+        let mut shots: Vec<(usize, std::result::Result<Shot, &str>)> = std::thread::scope(|s| {
+            par::spawn(s, || {
+                let made = job::run(Token::child(), || {
+                    let [mns, mnt] = collect(relief)?;
+                    let grids = || [Relief::new(&mns, &frame, wide), Relief::new(&mnt, &frame, wide)];
+                    Ok(trace::time("photos : grilles", grids))
+                });
+                // Toujours renseigné, même en cas d'échec : les autres fils l'attendent.
+                let _ = land.set(match made {
+                    Outcome::Completed(grids) => Ok(grids),
+                    Outcome::Cancelled => Err("annulé".into()),
+                    Outcome::Failed(e) => Err(e),
+                });
+            });
             // Surtout de l'attente : au moins de quoi occuper toutes les places que le serveur accorde.
             let workers = |q| (0..par::threads().max(8)).map(move |_| q);
+            let work = &work;
             let all: Vec<_> = queues.values().flat_map(workers).map(|q| par::spawn(s, move || work(q))).collect();
             all.into_iter().flat_map(par::join).collect()
         });
+        job::check();
+        if let Some(Err(e)) = land.get() {
+            return Err(e.as_str().into());
+        }
         shots.sort_by_key(|s| s.0);
         let [downloaded, decoded, aligned, accepted] = steps.map(AtomicUsize::into_inner);
         let (discovered, eligible) = (found.len(), list.len());

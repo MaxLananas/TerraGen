@@ -6,12 +6,14 @@ use crate::house::{Plot, Town};
 use crate::ign::{self, Bounds, Footprint};
 use crate::job::{self, CancelOnDrop, Outcome, Token};
 use crate::palette::{self, Catalog};
-use crate::photo::{Album, Stats};
+use crate::photo::{Album, Early, Stats};
 use crate::progress::{self, PHOTOS, Report, Waiting};
 use crate::projection::{from_geo, to_geo};
 /// Parallélisation des boucles indépendantes (projection, échantillonnage LiDAR).
 use crate::par;
 use crate::trees::{self, Decor};
+use std::collections::VecDeque;
+use std::sync::{Mutex, PoisonError};
 
 /// Le format `.schem` écrit largeur et longueur sur 16 bits.
 const FORMAT_SIDE: i32 = u16::MAX as i32;
@@ -225,6 +227,8 @@ pub fn build(zone: &[[f64; 2]], y_offset: i32, catalog: Option<&Catalog>, report
     let (lon, lat) = (range(&geo, 0), range(&geo, 1));
     const MARGIN: f64 = 3e-5;
     let bounds = Bounds { lon0: lon.0 - MARGIN, lat0: lat.0 - MARGIN, lon1: lon.1 + MARGIN, lat1: lat.1 + MARGIN };
+    // Le serveur des photos est le plus lent : la recherche part dès que l'emprise est connue.
+    let early = catalog.map(|_| Early::start(bounds));
     let wait = Waiting::new(report, "Téléchargement du relief LiDAR", &["sol", "toits et arbres"]);
     let (mnt, mns) = std::thread::scope(|s| {
         let a = par::spawn(s, || wait.track("sol", || ign::lidar("MNT", bounds)));
@@ -343,7 +347,7 @@ pub fn build(zone: &[[f64; 2]], y_offset: i32, catalog: Option<&Catalog>, report
     };
     // Les photos ne dépendent pas du sol, et leur serveur est le plus lent : les deux avancent ensemble.
     let (mut paint, album) = std::thread::scope(|s| -> Result<_> {
-        let Some(catalog) = catalog else {
+        let (Some(catalog), Some(early)) = (catalog, early) else {
             let blocks = vec!["minecraft:grass_block[snowy=false]".to_string()];
             let colors = vec![[50., 0., 0.]];
             return Ok((ground::Paint { cells: vec![0; size], blocks, colors, ..Default::default() }, None));
@@ -351,7 +355,7 @@ pub fn build(zone: &[[f64; 2]], y_offset: i32, catalog: Option<&Catalog>, report
         // Si le sol échoue, les photos s'arrêtent aussi.
         let photos = CancelOnDrop(Token::child());
         let token = photos.0.clone();
-        let album = s.spawn(move || job::run(token, || Album::open(bounds, &useful, &tally(report))));
+        let album = s.spawn(move || job::run(token, || Album::open(early, &useful, &tally(report))));
         let width = grid.w as usize;
         let site =
             Site { x0, z0, width, bounds, geo: &geo, ground: &ground, slope: &slope, surface: &surface, built: &built };
@@ -477,15 +481,24 @@ pub fn build(zone: &[[f64; 2]], y_offset: i32, catalog: Option<&Catalog>, report
 /// Avancement des photos : débit, pertes et temps restant au rythme constaté.
 fn tally(report: Report) -> impl Fn(usize, usize, usize, usize) + Sync {
     let start = std::time::Instant::now();
+    // Le serveur principal accepte une rafale puis ralentit : seul le rythme récent annonce la suite.
+    let recent = Mutex::new(VecDeque::from([(0., 0)]));
     move |done, total, kept, lost| {
         let spent = start.elapsed().as_secs_f64();
-        let rate = done as f64 / spent.max(0.1);
+        let rate = {
+            let mut recent = recent.lock().unwrap_or_else(PoisonError::into_inner);
+            recent.push_back((spent, done));
+            while recent.len() > 2 && recent[1].0 < spent - 15. {
+                recent.pop_front();
+            }
+            done.saturating_sub(recent[0].1) as f64 / (spent - recent[0].0).max(0.1)
+        };
         let mut text = format!("{done} sur {total}, dont {kept} recalées sur la ligne de toits du LiDAR");
         if lost > 0 {
             text += &format!(", {lost} non téléchargées");
         }
         // Les premières ne disent encore rien du rythme.
-        if spent > 3. && done < total {
+        if spent > 3. && done < total && rate > 0. {
             text += &format!("\n{rate:.1} par seconde, encore {}", progress::duration((total - done) as f64 / rate));
         }
         report(PHOTOS, &text);

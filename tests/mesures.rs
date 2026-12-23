@@ -3,15 +3,15 @@
 //!
 //! `cargo test --release --test mesures -- --ignored --nocapture`
 
+use mc_exporter::registry::Registry;
 use sha1::{Digest, Sha1};
 use std::io::Write as _;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use terragen::build::{self, Scene};
-use terragen::trees::Decor;
 use terragen::job::{self, Outcome, Token};
+use terragen::trees::Decor;
 use terragen::{app, minecraft, palette, schem, trace};
-use mc_exporter::registry::Registry;
 
 const ZONES: [(&str, [[f64; 2]; 4]); 2] = [
     ("Montmartre", [[2.3385, 48.8862], [2.3405, 48.8862], [2.3405, 48.8874], [2.3385, 48.8874]]),

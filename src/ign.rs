@@ -4,7 +4,8 @@ use crate::job::{self, CancelOnDrop, Token};
 use crate::net::{self, Kind};
 use crate::{Result, par, trace};
 use serde_json::Value;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 const EARTH: f64 = 6378137.0;
@@ -212,20 +213,29 @@ fn mosaic(
     if let [only] = all[..] {
         return load(&only);
     }
-    let mut out = vec![0; width * height * bytes];
-    for group in all.chunks(PARALLEL) {
-        let loaded: Vec<Result<Vec<u8>>> = std::thread::scope(|s| {
-            let jobs: Vec<_> = group.iter().map(|p| par::spawn(s, || load(p))).collect();
-            jobs.into_iter().map(par::join).collect()
-        });
-        for (p, raw) in group.iter().zip(loaded) {
-            for (row, line) in raw?.chunks_exact(p.w * bytes).enumerate() {
+    // Chaque morceau est rangé dès son arrivée : un seul en retard ne retient pas les suivants.
+    let out = Mutex::new(vec![0; width * height * bytes]);
+    let (next, failed) = (AtomicUsize::new(0), AtomicBool::new(false));
+    let work = || -> std::result::Result<(), String> {
+        while !failed.load(Ordering::Relaxed) {
+            let Some(p) = all.get(next.fetch_add(1, Ordering::Relaxed)) else { break };
+            let raw = load(p).map_err(|e| {
+                failed.store(true, Ordering::Relaxed);
+                e.to_string()
+            })?;
+            let mut out = out.lock().unwrap_or_else(PoisonError::into_inner);
+            for (row, line) in raw.chunks_exact(p.w * bytes).enumerate() {
                 let at = ((p.y + row) * width + p.x) * bytes;
                 out[at..at + line.len()].copy_from_slice(line);
             }
         }
-    }
-    Ok(out)
+        Ok(())
+    };
+    std::thread::scope(|s| {
+        let jobs: Vec<_> = (0..PARALLEL.min(all.len())).map(|_| par::spawn(s, work)).collect();
+        jobs.into_iter().map(par::join).collect::<std::result::Result<Vec<()>, _>>()
+    })?;
+    Ok(out.into_inner().unwrap_or_else(PoisonError::into_inner))
 }
 
 /// Grille LiDAR HD : `MNT` (sol) ou `MNS` (dessus de tout), à 50 cm.

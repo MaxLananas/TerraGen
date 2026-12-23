@@ -238,12 +238,16 @@ fn maps(b: Bounds) -> Map {
         })
     };
     let (supports, answer, plan) = std::thread::scope(|s| {
-        let supports = par::spawn(s, || ign::buildings("BDTOPO_V3:construction_lineaire", b).unwrap_or_default());
+        let supports = par::spawn(s, || ign::buildings("BDTOPO_V3:construction_lineaire", b).map_err(|e| e.to_string()));
         let plan = par::spawn(s, || street::paris(b));
         let answer = ign::openstreetmap_tiles(b, &query);
         (par::join(supports), answer, par::join(plan))
     });
     let mut warnings = Vec::new();
+    let supports = supports.unwrap_or_else(|_| {
+        warnings.push("La BD TOPO ne donne pas les murs de soutènement : seuls ceux d'OpenStreetMap sont tracés.".to_string());
+        Vec::new()
+    });
     let plan = match plan {
         Some(Err(_)) => {
             warnings.push("Le plan de voirie de Paris ne répond pas : bords de trottoir estimés.".to_string());
@@ -309,7 +313,10 @@ fn maps(b: Bounds) -> Map {
             warnings,
         };
     }
-    let roads = ign::buildings("BDTOPO_V3:troncon_de_route", b).unwrap_or_default();
+    let roads = ign::buildings("BDTOPO_V3:troncon_de_route", b).unwrap_or_else(|_| {
+        warnings.push("La BD TOPO ne donne pas les routes non plus : aucune voie n'est tracée.".to_string());
+        Vec::new()
+    });
     let ways = roads.into_iter().filter_map(|r| {
         if r.props["position_par_rapport_au_sol"].as_str().is_some_and(|p| p != "0") {
             return None;
