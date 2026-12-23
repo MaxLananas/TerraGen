@@ -36,13 +36,14 @@ jobs:
         # Lire un fichier est instantané ; lancer `rustc` sur une machine neuve coûte plusieurs secondes.
         run: echo "version=$(head -c 12 ~/.rustup/update-hashes/stable-* || echo stable)" >> "$GITHUB_OUTPUT"
 
+      # La clé suit aussi ce fichier : changer les options de compilation doit refaire le cache.
       - uses: actions/cache@v5
         with:
           path: |
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             target
-          key: test-${{ steps.rust.outputs.version }}-${{ hashFiles('Cargo.lock', '**/Cargo.toml') }}
+          key: test-${{ steps.rust.outputs.version }}-${{ hashFiles('Cargo.lock', '**/Cargo.toml', '.github/workflows/build.yml') }}
           restore-keys: test-${{ steps.rust.outputs.version }}-
 
       - name: Tests
