@@ -83,7 +83,7 @@ fn zones_de_reference() {
             let scene = build::build(&zone, 0, Some(&catalog), &report);
             let (wall, (end, peak)) = (start.elapsed().as_secs_f64(), usage());
             let stats = trace::take();
-            let settled = !stats.keys().any(|k| k.starts_with("attente") || k.starts_with("osm"));
+            let settled = !stats.keys().any(|k| k.starts_with("attente"));
             let state = if pass == 0 { "FROID" } else if settled { "CHAUD COMPLET" } else { "chaud incomplet" };
             let mut text = format!(
                 "{name}, {state} (passage {pass}), {cores} cœurs : {wall:.2} s, CPU {:.2} s, {peak:.0} Mo",
@@ -99,14 +99,13 @@ fn zones_de_reference() {
                         write.elapsed().as_secs_f64(),
                         raw.len(),
                         prints(s),
-                        s.warnings.join(" | ")
+                        s.warnings.iter().cloned().chain(s.photos.iter().map(|p| p.to_string())).collect::<Vec<_>>().join(" | ")
                     );
                 }
                 Err(e) => text += &format!("\nÉCHEC : {e}"),
             }
             if pass > 0 && !settled {
-                let kept = stats.keys().find(|k| k.starts_with("album")).cloned().unwrap_or_default();
-                println!("{text}\n{kept}");
+                println!("{text}");
                 continue;
             }
             let steps = steps.into_inner().unwrap();

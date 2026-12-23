@@ -1,6 +1,6 @@
 //! Export au format Sponge v2 (`.schem`), lu par WorldEdit et FAWE.
 
-use crate::Result;
+use crate::{Result, job};
 use crate::build::{Column, Scene};
 use flate2::{Compression, write::GzEncoder};
 use std::io::{BufWriter, Write};
@@ -167,6 +167,7 @@ pub fn write(scene: &Scene, version: Option<i32>, out: impl Write) -> Result<()>
     let mut data = Vec::with_capacity(scene.width * height * scene.length);
     let mut queues = decors.map(|d| d.blocks.iter().peekable());
     for y in y0..=y1 {
+        job::check();
         for (i, (block, column)) in layer.iter_mut().zip(&scene.columns).enumerate() {
             *block = match column {
                 None => AIR,
@@ -317,6 +318,7 @@ mod tests {
             houses: Decor::default(),
             trees,
             warnings: vec![],
+            photos: None,
         };
         let mut file = Vec::new();
         write(&scene, Some(4325), &mut file).unwrap();

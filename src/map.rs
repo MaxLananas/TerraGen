@@ -1,6 +1,6 @@
 //! Carte IGN glissante : déplacement, zoom et dessin de la sélection.
 
-use crate::ign;
+use crate::net::{self, Kind};
 use eframe::egui::{self, Color32, Pos2, Rect, Stroke, Vec2, pos2, vec2};
 use std::collections::HashMap;
 use std::f64::consts::PI;
@@ -61,11 +61,11 @@ fn load((layer, z, x, y): Key) -> Option<egui::ColorImage> {
         Layer::Photo => ("ORTHOIMAGERY.ORTHOPHOTOS", "jpeg"),
         Layer::Plan => ("GEOGRAPHICALGRIDSYSTEMS.PLANIGNV2", "png"),
     };
-    let data = ign::fetch(&format!(
+    let url = format!(
         "https://data.geopf.fr/wmts?SERVICE=WMTS&REQUEST=GetTile&VERSION=1.0.0&LAYER={name}&STYLE=normal\
          &FORMAT=image/{format}&TILEMATRIXSET=PM&TILEMATRIX={z}&TILEROW={y}&TILECOL={x}"
-    ))
-    .ok()?;
+    );
+    let data = net::fetch(&url, Kind::Image).ok()?;
     let img = image::load_from_memory(&data).ok()?.to_rgba8();
     Some(egui::ColorImage::from_rgba_unmultiplied([img.width() as usize, img.height() as usize], &img))
 }

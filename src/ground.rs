@@ -238,10 +238,10 @@ fn maps(b: Bounds) -> Map {
         })
     };
     let (supports, answer, plan) = std::thread::scope(|s| {
-        let supports = s.spawn(|| ign::buildings("BDTOPO_V3:construction_lineaire", b).unwrap_or_default());
-        let plan = s.spawn(|| street::paris(b));
+        let supports = par::spawn(s, || ign::buildings("BDTOPO_V3:construction_lineaire", b).unwrap_or_default());
+        let plan = par::spawn(s, || street::paris(b));
         let answer = ign::openstreetmap_tiles(b, &query);
-        (supports.join().unwrap(), answer, plan.join().unwrap())
+        (par::join(supports), answer, par::join(plan))
     });
     let mut warnings = Vec::new();
     let plan = match plan {
@@ -621,13 +621,13 @@ pub fn paint(site: &Site, catalog: &Catalog, report: Report) -> Result<Paint> {
     let names = ["photo aérienne", "nature du sol", "routes"];
     let wait = Waiting::new(report, "Téléchargement du sol", &names);
     let (photo, cosia, map) = std::thread::scope(|s| {
-        let photo = s.spawn(|| wait.track(names[0], || ign::picture("ORTHOIMAGERY.ORTHOPHOTOS", site.bounds, 0.2)));
-        let cosia = s.spawn(|| {
+        let photo = par::spawn(s, || wait.track(names[0], || ign::picture("ORTHOIMAGERY.ORTHOPHOTOS", site.bounds, 0.2)));
+        let cosia = par::spawn(s, || {
             let layer = |years: &str| ign::picture(&format!("IGNF_COSIA_{years}"), site.bounds, 0.5);
             wait.track(names[1], || layer("2024-2026").or_else(|_| layer("2021-2023")))
         });
-        let ways = s.spawn(|| wait.track(names[2], || maps(site.bounds)));
-        (photo.join().unwrap(), cosia.join().unwrap(), ways.join().unwrap())
+        let ways = par::spawn(s, || wait.track(names[2], || maps(site.bounds)));
+        (par::join(photo), par::join(cosia), par::join(ways))
     });
     let (photo, cosia) = (photo?, cosia?);
     let Map { mut ways, walls, trees: inventory, crossings, lawns, strips, plan, mut warnings } = map;

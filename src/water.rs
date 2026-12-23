@@ -178,11 +178,11 @@ fn pool_shaped(cells: &[usize], swimming: &[bool], w: usize, scale: f64) -> bool
 pub fn find(site: &Site, field: &Field, hints: &[Hint], scale: f64, report: Report) -> Result<Water> {
     let wait = Waiting::new(report, "Téléchargement de l'eau", &["rivières et étangs", "ruisseaux"]);
     let (areas, lines) = std::thread::scope(|s| {
-        let a = s.spawn(|| {
+        let a = par::spawn(s, || {
             wait.track("rivières et étangs", || ign::buildings("BDTOPO_V3:surface_hydrographique", site.bounds))
         });
-        let b = s.spawn(|| wait.track("ruisseaux", || ign::buildings("BDTOPO_V3:troncon_hydrographique", site.bounds)));
-        (a.join().unwrap(), b.join().unwrap())
+        let b = par::spawn(s, || wait.track("ruisseaux", || ign::buildings("BDTOPO_V3:troncon_hydrographique", site.bounds)));
+        (par::join(a), par::join(b))
     });
     report("Calcul de l'eau", "contours");
     // Les eaux souterraines ou à sec une partie de l'année ne comptent que si CoSIA y voit de l'eau.

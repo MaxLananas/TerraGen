@@ -1,14 +1,17 @@
 //! Fenêtre principale.
 
+use crate::estimate::{History, Run};
+use crate::job::{Outcome, Token};
 use crate::map::{Layer, Map, Marker};
-use crate::progress::Report;
-use crate::{Result, build, ign, minecraft, palette, paths, schem};
+use crate::photo::Stats;
+use crate::progress::{self, PHOTOS, Report};
+use crate::{Result, build, ign, job, minecraft, net, palette, paths, schem, trace};
 use eframe::egui::{self, Color32, RichText};
 use mc_exporter::preview::{self, Camera, PreviewMesh};
 use mc_exporter::registry::Registry;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, channel};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 /// Surface au-delà de laquelle l'aperçu 3D risque de saturer la mémoire.
@@ -29,6 +32,35 @@ pub struct Generated {
     pub trees: usize,
     pub warnings: Vec<String>,
     pub seconds: f64,
+    pub photos: Option<Stats>,
+    /// Durée de chaque étape, pour les prochaines estimations.
+    pub run: Run,
+}
+
+/// Durées des étapes, relevées au fil des messages d'avancement.
+#[derive(Default)]
+struct Clock {
+    current: Option<(String, Instant)>,
+    network: f64,
+    photos: Option<(Instant, f64)>,
+}
+
+impl Clock {
+    fn see(&mut self, step: &str) {
+        if step == PHOTOS {
+            let (start, spent) = self.photos.get_or_insert((Instant::now(), 0.));
+            *spent = start.elapsed().as_secs_f64();
+            return;
+        }
+        if self.current.as_ref().is_some_and(|c| c.0 == step) {
+            return;
+        }
+        if let Some((last, start)) = self.current.replace((step.to_string(), Instant::now())) {
+            if last.starts_with("Téléchargement") {
+                self.network += start.elapsed().as_secs_f64();
+            }
+        }
+    }
 }
 
 pub fn generate(
@@ -40,6 +72,12 @@ pub fn generate(
     report: Report,
 ) -> Result<Generated> {
     let start = Instant::now();
+    let clock: Mutex<Clock> = Mutex::default();
+    let report = &|step: &str, detail: &str| {
+        clock.lock().unwrap_or_else(PoisonError::into_inner).see(step);
+        report(step, detail);
+    };
+    trace::take();
     report("Couleurs des blocs du jeu", "");
     let mut catalog = reg.map(palette::catalog).transpose()?;
     if let Some(c) = catalog.as_mut().filter(|_| !trees) {
@@ -50,7 +88,9 @@ pub fn generate(
     let (y0, y1) = scene.y_range();
     let mut data = Vec::new();
     schem::write(&scene, reg.and_then(|r| r.assets.jar_data_version()), &mut data)?;
-    ign::save(path, &data)?;
+    // Dernière occasion d'annuler : le fichier précédent reste intact.
+    job::check();
+    net::save(path, &data)?;
 
     let mut warnings = scene.warnings;
     if reg.is_none() {
@@ -62,6 +102,15 @@ pub fn generate(
     if scene.ignored > 0 {
         warnings.push(format!("{} emprise(s) ignorée(s) : moins de 1,5 m de haut sur le LiDAR.", scene.ignored));
     }
+    let clock = clock.into_inner().unwrap_or_else(PoisonError::into_inner);
+    let asked = trace::take().iter().filter(|(k, _)| k.starts_with("attente")).map(|(_, s)| s.count).sum::<usize>();
+    let run = Run {
+        seconds: start.elapsed().as_secs_f64(),
+        network: clock.network,
+        photos: clock.photos.zip(scene.photos.as_ref()).map(|((_, spent), p)| (spent, p.downloaded)),
+        warm: asked == 0,
+        partial: scene.photos.as_ref().is_some_and(|p| p.downloaded < p.eligible),
+    };
     Ok(Generated {
         path: path.to_path_buf(),
         min: [scene.x0, y0, scene.z0],
@@ -69,7 +118,9 @@ pub fn generate(
         buildings: scene.buildings,
         trees: scene.trees.count,
         warnings,
-        seconds: start.elapsed().as_secs_f64(),
+        seconds: run.seconds,
+        photos: scene.photos,
+        run,
     })
 }
 
@@ -87,8 +138,18 @@ enum Message {
     Place([f64; 2]),
     Generated(Generated),
     Mesh(Arc<PreviewMesh>),
+    Cancelled,
     Failed(String),
     Done,
+}
+
+/// Travail en cours dans son propre fil.
+struct Job {
+    messages: Receiver<Message>,
+    token: Token,
+    start: Instant,
+    /// Annoncé au départ.
+    range: Option<(f64, f64)>,
 }
 
 struct App {
@@ -103,7 +164,11 @@ struct App {
     result: Option<Generated>,
     registry: Arc<Mutex<Option<Arc<Registry>>>>,
     has_jar: bool,
-    job: Option<Receiver<Message>>,
+    job: Option<Job>,
+    history: History,
+    /// Enregistrement en cours : chemin écrit, ou erreur ; rien si la fenêtre a été fermée.
+    saving: Option<Receiver<Option<std::result::Result<PathBuf, String>>>>,
+    cancelled: bool,
     steps: Vec<Step>,
     error: Option<String>,
     saved: Option<String>,
@@ -139,6 +204,9 @@ pub fn run(zone: Vec<[f64; 2]>) -> eframe::Result {
                 registry: Arc::default(),
                 has_jar: minecraft::find_jar().is_some(),
                 job: None,
+                history: History::load(),
+                saving: None,
+                cancelled: false,
                 steps: Vec::new(),
                 error: None,
                 saved: None,
@@ -160,36 +228,57 @@ impl App {
         step: &'static str,
         work: impl FnOnce(&(dyn Fn(Message) + Sync)) -> Result<()> + Send + 'static,
     ) {
-        let (tx, rx) = channel();
+        let (tx, messages) = channel();
         let ctx = ctx.clone();
-        self.job = Some(rx);
+        let token = Token::default();
+        self.job = Some(Job { messages, token: token.clone(), start: Instant::now(), range: None });
         self.steps.clear();
         self.advance(step.into(), String::new());
         self.error = None;
+        self.cancelled = false;
         std::thread::spawn(move || {
             let send = |m| {
                 let _ = tx.send(m);
                 ctx.request_repaint();
             };
-            if let Err(e) = work(&send) {
-                send(Message::Failed(e.to_string()));
+            match job::run(token, || work(&send)) {
+                Outcome::Completed(()) => {}
+                Outcome::Cancelled => send(Message::Cancelled),
+                Outcome::Failed(e) => send(Message::Failed(e)),
             }
             send(Message::Done);
         });
     }
 
     fn advance(&mut self, title: String, detail: String) {
-        if let Some(last) = self.steps.last_mut() {
-            if last.title == title {
+        // Les photos avancent à côté des autres étapes, et se terminent à leur propre signal.
+        let aside = title == PHOTOS;
+        let open = self.steps.iter_mut().rev().find(|s| s.seconds.is_none() && (s.title == PHOTOS) == aside);
+        if let Some(last) = open {
+            if last.title == title && !(aside && detail.is_empty()) {
                 last.detail = detail;
                 return;
             }
             last.seconds = Some(last.start.elapsed().as_secs_f64());
         }
-        self.steps.push(Step { title, detail, start: Instant::now(), seconds: None });
+        if !aside || !detail.is_empty() {
+            self.steps.push(Step { title, detail, start: Instant::now(), seconds: None });
+        }
     }
 
     fn progress(&self, ui: &mut egui::Ui) {
+        if let Some(job) = &self.job {
+            let spent = job.start.elapsed().as_secs_f64();
+            let mut text = format!("{} écoulées", progress::duration(spent));
+            if let Some((lo, hi)) = job.range {
+                text += &match (lo - spent, hi - spent) {
+                    (_, hi) if hi <= 0. => ", plus long que prévu".to_string(),
+                    (lo, hi) if lo <= 0. => format!(", encore {} au plus", progress::duration(hi)),
+                    (lo, hi) => format!(", encore {} à {}", progress::duration(lo), progress::duration(hi)),
+                };
+            }
+            ui.weak(text);
+        }
         for s in &self.steps {
             ui.horizontal(|ui| match s.seconds {
                 Some(t) => {
@@ -201,28 +290,39 @@ impl App {
                     ui.label(RichText::new(format!("{} ({:.0} s)", s.title, s.start.elapsed().as_secs_f64())).strong());
                 }
                 None => {
-                    ui.colored_label(RED, "✖");
+                    ui.colored_label(if self.cancelled { ORANGE } else { RED }, "✖");
                     ui.label(&s.title);
                 }
             });
             if s.seconds.is_none() && !s.detail.is_empty() {
-                ui.indent("detail", |ui| ui.label(&s.detail));
+                ui.indent(&s.title, |ui| ui.label(&s.detail));
             }
         }
     }
 
     fn poll(&mut self) {
-        let Some(rx) = self.job.take() else { return };
+        if let Some(done) = self.saving.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            self.saving = None;
+            match done {
+                Some(Ok(path)) => self.saved = Some(format!("Enregistré : {}", path.display())),
+                Some(Err(e)) => self.error = Some(format!("Enregistrement impossible : {e}")),
+                None => {}
+            }
+        }
+        let Some(job) = self.job.take() else { return };
         let mut running = true;
         loop {
             use std::sync::mpsc::TryRecvError;
-            match rx.try_recv() {
+            match job.messages.try_recv() {
                 Ok(Message::Step(title, detail)) => self.advance(title, detail),
                 Ok(Message::Place(at)) => {
                     self.map.go_to(at);
                     self.view_3d = false;
                 }
                 Ok(Message::Generated(g)) => {
+                    self.history.learn(&self.map.points, &g.run);
+                    // Une estimation moins fine la prochaine fois, rien de plus.
+                    let _ = self.history.save();
                     self.map.markers = g.buildings.iter().map(marker).collect();
                     self.result = Some(g);
                 }
@@ -233,12 +333,15 @@ impl App {
                     self.has_jar = true;
                     self.view_3d = true;
                 }
+                Ok(Message::Cancelled) => self.cancelled = true,
                 Ok(Message::Failed(e)) => self.error = Some(e),
                 Ok(Message::Done) => {
                     running = false;
                     // Après une erreur, l'étape fautive reste ouverte pour qu'on la voie.
-                    if let (None, Some(last)) = (&self.error, self.steps.last_mut()) {
-                        last.seconds = Some(last.start.elapsed().as_secs_f64());
+                    if self.error.is_none() && !self.cancelled {
+                        for s in self.steps.iter_mut().filter(|s| s.seconds.is_none()) {
+                            s.seconds = Some(s.start.elapsed().as_secs_f64());
+                        }
                     }
                 }
                 Err(TryRecvError::Empty) => break,
@@ -252,13 +355,14 @@ impl App {
             }
         }
         if running {
-            self.job = Some(rx);
+            self.job = Some(job);
         }
     }
 
     fn generate(&mut self, ctx: &egui::Context) {
         let (zone, y_offset, registry) = (self.map.points.clone(), self.y_offset, self.registry.clone());
         let trees = self.trees;
+        let range = self.history.estimate(&zone).map(|e| e.range);
         self.result = None;
         self.mesh = None;
         self.saved = None;
@@ -278,18 +382,26 @@ impl App {
                 None => Ok(()),
             }
         });
+        if let Some(job) = &mut self.job {
+            job.range = range;
+        }
     }
 
-    fn save(&mut self) {
+    /// La fenêtre de choix et la copie se font à part : l'interface ne se fige pas.
+    fn save(&mut self, ctx: &egui::Context) {
         let Some(result) = &self.result else { return };
         let name = format!("bte_{}_{}.schem", result.min[0], result.min[2]);
-        let dialog = rfd::FileDialog::new().set_file_name(name).add_filter("Schematic", &["schem"]);
-        if let Some(target) = dialog.save_file() {
-            match std::fs::copy(&result.path, &target) {
-                Ok(_) => self.saved = Some(format!("Enregistré : {}", target.display())),
-                Err(e) => self.error = Some(format!("Enregistrement impossible : {e}")),
-            }
-        }
+        let (from, ctx, (tx, rx)) = (result.path.clone(), ctx.clone(), channel());
+        self.saving = Some(rx);
+        self.saved = None;
+        std::thread::spawn(move || {
+            let dialog = rfd::FileDialog::new().set_file_name(name).add_filter("Schematic", &["schem"]);
+            let copy = |to: PathBuf| {
+                std::fs::read(&from).map_err(Into::into).and_then(|data| net::save(&to, &data)).map(|()| to)
+            };
+            let _ = tx.send(dialog.save_file().map(|to| copy(to).map_err(|e| e.to_string())));
+            ctx.request_repaint();
+        });
     }
 
     fn panel(&mut self, ui: &mut egui::Ui) {
@@ -331,15 +443,23 @@ impl App {
         });
         ui.checkbox(&mut self.trees, "Planter les arbres");
         ui.add_space(6.);
+        if let Some(e) = self.history.estimate(&self.map.points).filter(|_| !busy) {
+            ui.weak(e.to_string());
+        }
         let ready = !busy && self.map.points.len() >= 3;
         if ui.add_enabled(ready, egui::Button::new(RichText::new("Générer").size(17.))).clicked() {
             self.generate(&ctx);
         }
-        if self.job.is_some() {
+        if let Some(job) = &self.job {
+            let stopping = job.token.cancelled();
+            let text = if stopping { "Annulation…" } else { "Annuler" };
+            if ui.add_enabled(!stopping, egui::Button::new(text)).clicked() {
+                job.token.cancel();
+            }
             self.progress(ui);
             // Les chronomètres avancent même quand le calcul n'a rien de neuf à dire.
             ctx.request_repaint_after(Duration::from_millis(200));
-        } else if self.error.is_some() {
+        } else if self.error.is_some() || self.cancelled {
             self.progress(ui);
         } else if self.steps.len() > 1 {
             ui.collapsing("Détail du calcul", |ui| self.progress(ui));
@@ -347,12 +467,21 @@ impl App {
         if let Some(e) = &self.error {
             ui.colored_label(RED, e);
         }
+        if self.cancelled {
+            ui.colored_label(ORANGE, "Annulé. Ce qui est déjà téléchargé resservira.");
+        }
 
         let Some(r) = &self.result else { return };
         ui.separator();
         ui.label(RichText::new(format!("{} bâtiments, {} arbres", r.buildings.len(), r.trees)).strong());
         ui.label(format!("{} × {} × {} blocs, en {:.1} s", r.size[0], r.size[1], r.size[2], r.seconds));
         ui.label(format!("Coin minimum : {} {} {}", r.min[0], r.min[1], r.min[2]));
+        let last: [i64; 3] = std::array::from_fn(|k| r.min[k] as i64 + r.size[k] as i64 - 1);
+        ui.label(format!("Coin maximum : {} {} {}", last[0], last[1], last[2]));
+        if let Some(p) = &r.photos {
+            ui.label(format!("Photos de rue : {} recalées sur {}, {} utiles", p.accepted, p.eligible, p.used))
+                .on_hover_text(p.to_string());
+        }
         for w in &r.warnings {
             ui.colored_label(ORANGE, w);
         }
@@ -362,8 +491,8 @@ impl App {
         }
         ui.add_space(6.);
         let path = r.path.clone();
-        if ui.add_enabled(!busy, egui::Button::new("Enregistrer le .schem…")).clicked() {
-            self.save();
+        if ui.add_enabled(!busy && self.saving.is_none(), egui::Button::new("Enregistrer le .schem…")).clicked() {
+            self.save(&ctx);
         }
         if let Some(s) = &self.saved {
             ui.label(s);
@@ -395,12 +524,12 @@ fn registry_of(
     slot: &Mutex<Option<Arc<Registry>>>,
     jar: &Path,
 ) -> Result<Arc<Registry>> {
-    let mut slot = slot.lock().map_err(|_| "textures indisponibles")?;
-    if slot.is_none() {
-        send(Message::Step("Lecture des textures du jeu".into(), String::new()));
-        *slot = Some(minecraft::load_registry(jar)?);
+    let mut slot = slot.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(known) = &*slot {
+        return Ok(known.clone());
     }
-    Ok(slot.clone().unwrap())
+    send(Message::Step("Lecture des textures du jeu".into(), String::new()));
+    Ok(slot.insert(minecraft::load_registry(jar)?).clone())
 }
 
 fn show_mesh(send: &(dyn Fn(Message) + Sync), reg: &Registry, path: &Path) -> Result<()> {

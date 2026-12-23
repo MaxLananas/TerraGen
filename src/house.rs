@@ -195,6 +195,7 @@ impl Town<'_> {
             .flatten()
             .collect();
         for (id, shell) in shells.iter().enumerate() {
+            job::check();
             if let Some(shell) = shell {
                 self.house(id as u32, &plots[id], shell, &members[id], &looks, &smooth, &mut site, &mut tops);
             }

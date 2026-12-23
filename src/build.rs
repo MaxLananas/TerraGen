@@ -4,9 +4,10 @@ use crate::Result;
 use crate::ground::{self, Site};
 use crate::house::{Plot, Town};
 use crate::ign::{self, Bounds, Footprint};
+use crate::job::{self, CancelOnDrop, Outcome, Token};
 use crate::palette::{self, Catalog};
-use crate::photo::Album;
-use crate::progress::{Report, Waiting};
+use crate::photo::{Album, Stats};
+use crate::progress::{self, PHOTOS, Report, Waiting};
 use crate::projection::{from_geo, to_geo};
 /// Parallélisation des boucles indépendantes (projection, échantillonnage LiDAR).
 use crate::par;
@@ -74,6 +75,8 @@ pub struct Scene {
     pub houses: Decor,
     pub trees: Decor,
     pub warnings: Vec<String>,
+    /// Ce que sont devenues les photos de rue.
+    pub photos: Option<Stats>,
 }
 
 pub type Rings = Vec<Vec<[f64; 2]>>;
@@ -182,9 +185,9 @@ pub fn build(zone: &[[f64; 2]], y_offset: i32, catalog: Option<&Catalog>, report
     let wait = Waiting::new(report, "Téléchargement des bâtiments", &["cadastre", "BD TOPO"]);
     let (cadastre, bdtopo) = std::thread::scope(|s| {
         let layer = "CADASTRALPARCELS.PARCELLAIRE_EXPRESS:batiment";
-        let a = s.spawn(|| wait.track("cadastre", || ign::buildings(layer, wfs)));
-        let b = s.spawn(|| wait.track("BD TOPO", || ign::buildings("BDTOPO_V3:batiment", wfs)));
-        (a.join().unwrap(), b.join().unwrap())
+        let a = par::spawn(s, || wait.track("cadastre", || ign::buildings(layer, wfs)));
+        let b = par::spawn(s, || wait.track("BD TOPO", || ign::buildings("BDTOPO_V3:batiment", wfs)));
+        (par::join(a), par::join(b))
     });
     let shape = |f: &Footprint| -> Result<Shape> {
         let rings = project(&f.rings)?;
@@ -224,9 +227,9 @@ pub fn build(zone: &[[f64; 2]], y_offset: i32, catalog: Option<&Catalog>, report
     let bounds = Bounds { lon0: lon.0 - MARGIN, lat0: lat.0 - MARGIN, lon1: lon.1 + MARGIN, lat1: lat.1 + MARGIN };
     let wait = Waiting::new(report, "Téléchargement du relief LiDAR", &["sol", "toits et arbres"]);
     let (mnt, mns) = std::thread::scope(|s| {
-        let a = s.spawn(|| wait.track("sol", || ign::lidar("MNT", bounds)));
-        let b = s.spawn(|| wait.track("toits et arbres", || ign::lidar("MNS", bounds)));
-        (a.join().unwrap(), b.join().unwrap())
+        let a = par::spawn(s, || wait.track("sol", || ign::lidar("MNT", bounds)));
+        let b = par::spawn(s, || wait.track("toits et arbres", || ign::lidar("MNS", bounds)));
+        (par::join(a), par::join(b))
     });
     let (mnt, mns) = (mnt?, mns?);
     let ground: Vec<f64> = {
@@ -260,6 +263,7 @@ pub fn build(zone: &[[f64; 2]], y_offset: i32, catalog: Option<&Catalog>, report
     let mut ignored = 0;
     let mut plans: Vec<(Building, Vec<[i32; 2]>, Vec<usize>, usize)> = Vec::new();
     for (k, s) in shapes.iter().enumerate() {
+        job::check();
         report("Hauteur des bâtiments", &format!("{} sur {}", k + 1, shapes.len()));
         let mut wall: Vec<[i32; 2]> = Vec::new();
         for r in &s.rings {
@@ -331,15 +335,40 @@ pub fn build(zone: &[[f64; 2]], y_offset: i32, catalog: Option<&Catalog>, report
     }
 
     let built: Vec<bool> = (0..size).map(|i| footprint[i] != NONE || owner[i] != NONE).collect();
-    let mut paint = if let Some(catalog) = catalog {
+    let own: Vec<u32> = (0..size).map(|i| if owner[i] != NONE { owner[i] } else { footprint[i] }).collect();
+    // Une photo sert si un bâtiment est à portée de lecture.
+    let useful = |p: [f64; 2]| {
+        let Some([x, z]) = from_geo(p[0], p[1]) else { return false };
+        around([x.floor() as i32, z.floor() as i32], 22).filter_map(|c| grid.index(c)).any(|i| own[i] != NONE)
+    };
+    // Les photos ne dépendent pas du sol, et leur serveur est le plus lent : les deux avancent ensemble.
+    let (mut paint, album) = std::thread::scope(|s| -> Result<_> {
+        let Some(catalog) = catalog else {
+            let blocks = vec!["minecraft:grass_block[snowy=false]".to_string()];
+            let colors = vec![[50., 0., 0.]];
+            return Ok((ground::Paint { cells: vec![0; size], blocks, colors, ..Default::default() }, None));
+        };
+        // Si le sol échoue, les photos s'arrêtent aussi.
+        let photos = CancelOnDrop(Token::child());
+        let token = photos.0.clone();
+        let album = s.spawn(move || job::run(token, || Album::open(bounds, &useful, &tally(report))));
         let width = grid.w as usize;
         let site =
             Site { x0, z0, width, bounds, geo: &geo, ground: &ground, slope: &slope, surface: &surface, built: &built };
-        crate::trace::time("sol : total", || ground::paint(&site, catalog, report))?
-    } else {
-        let blocks = vec!["minecraft:grass_block[snowy=false]".to_string()];
-        ground::Paint { cells: vec![0; size], blocks, colors: vec![[50., 0., 0.]], ..Default::default() }
-    };
+        let mut paint = crate::trace::time("sol : total", || ground::paint(&site, catalog, report))?;
+        // Sans photos, on construit quand même ; mais on le dit.
+        let album = match par::join(album) {
+            Outcome::Completed(album) => album,
+            Outcome::Cancelled => None,
+            Outcome::Failed(e) => {
+                paint.warnings.push(format!("photos de rue indisponibles ({e}) : façades sans fenêtres"));
+                None
+            }
+        };
+        job::check();
+        report(PHOTOS, "");
+        Ok((paint, album))
+    })?;
 
     let kept: Vec<usize> = plans.iter().flat_map(|p| p.2.iter().copied()).collect();
     let mut active = vec![false; size];
@@ -365,8 +394,8 @@ pub fn build(zone: &[[f64; 2]], y_offset: i32, catalog: Option<&Catalog>, report
         })
         .collect();
 
+    let mut photos = None;
     // Fiche BD TOPO de chaque bâtiment : celle qui recouvre le plus de ses blocs.
-    let own: Vec<u32> = (0..size).map(|i| if owner[i] != NONE { owner[i] } else { footprint[i] }).collect();
     let (houses, tops) = if let Some(catalog) = catalog {
         let mut votes: Vec<std::collections::HashMap<usize, usize>> = vec![Default::default(); plans.len()];
         for (k, f) in bdtopo.iter().enumerate() {
@@ -384,19 +413,6 @@ pub fn build(zone: &[[f64; 2]], y_offset: i32, catalog: Option<&Catalog>, report
             .collect();
         let photo = paint.photo.take().ok_or("photo aérienne absente")?;
         let color = |i: usize| photo.sample(geo[i][0], geo[i][1]).map(palette::from_srgb);
-        // Une photo sert si un bâtiment est à portée de lecture.
-        let useful = |p: [f64; 2]| {
-            let Some([x, z]) = from_geo(p[0], p[1]) else { return false };
-            around([x.floor() as i32, z.floor() as i32], 22).filter_map(|c| grid.index(c)).any(|i| own[i] != NONE)
-        };
-        let album = Album::open(bounds, &useful, &|k, n| {
-            report("Photos de rue", &format!("{k} sur {n}, recalées sur la ligne de toits du LiDAR"));
-        });
-        // Sans photos, on construit quand même ; mais on le dit.
-        let album = album.unwrap_or_else(|e| {
-            paint.warnings.push(format!("photos de rue indisponibles ({e}) : façades sans fenêtres"));
-            None
-        });
         let town = Town {
             album: album.as_ref(),
             x0,
@@ -410,8 +426,20 @@ pub fn build(zone: &[[f64; 2]], y_offset: i32, catalog: Option<&Catalog>, report
             photo: &color,
             catalog,
         };
-        crate::trace::record(&format!("album : {} photos gardées", album.as_ref().map_or(0, |a| a.len())), 0., 0, true);
-        town.raise(&plots, &|k| report("Bâtiments", &format!("murs, fenêtres et toit, {} sur {}", k + 1, plots.len())))
+        let built =
+            town.raise(&plots, &|k| report("Bâtiments", &format!("murs, fenêtres et toit, {} sur {}", k + 1, plots.len())));
+        if let Some(album) = &album {
+            let stats = album.stats();
+            if album.lost() > 0 {
+                paint.warnings.push(format!(
+                    "{} photos de rue sur {} n'ont pas pu être téléchargées : régénérer la zone les redemandera.",
+                    album.lost(),
+                    stats.eligible
+                ));
+            }
+            photos = Some(stats);
+        }
+        built
     } else {
         (Decor::default(), vec![None; size])
     };
@@ -442,7 +470,26 @@ pub fn build(zone: &[[f64; 2]], y_offset: i32, catalog: Option<&Catalog>, report
         masonry: paint.masonry,
         surfaces: paint.blocks.into_iter().zip(paint.colors).collect(),
         warnings: paint.warnings,
+        photos,
     })
+}
+
+/// Avancement des photos : débit, pertes et temps restant au rythme constaté.
+fn tally(report: Report) -> impl Fn(usize, usize, usize, usize) + Sync {
+    let start = std::time::Instant::now();
+    move |done, total, kept, lost| {
+        let spent = start.elapsed().as_secs_f64();
+        let rate = done as f64 / spent.max(0.1);
+        let mut text = format!("{done} sur {total}, dont {kept} recalées sur la ligne de toits du LiDAR");
+        if lost > 0 {
+            text += &format!(", {lost} non téléchargées");
+        }
+        // Les premières ne disent encore rien du rythme.
+        if spent > 3. && done < total {
+            text += &format!("\n{rate:.1} par seconde, encore {}", progress::duration((total - done) as f64 / rate));
+        }
+        report(PHOTOS, &text);
+    }
 }
 
 impl Scene {
