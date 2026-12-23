@@ -1,4 +1,4 @@
-# TEMPORAIRE (6) : compare les générations réelles avant et après.
+# TEMPORAIRE (7) : compare les générations réelles avant et après.
 name: e2e
 on:
   push:

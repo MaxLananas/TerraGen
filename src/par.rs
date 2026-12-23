@@ -46,6 +46,11 @@ where
 /// Comme `map`, pour des tâches peu nombreuses et de durées très inégales : chaque fil
 /// prend la suivante dès qu'il a fini.
 pub fn each<T: Send>(n: usize, f: &(dyn Fn(usize) -> T + Sync)) -> Vec<T> {
+    each_on(usize::MAX, n, f)
+}
+
+/// `each` avec au plus `limit` fils.
+pub fn each_on<T: Send>(limit: usize, n: usize, f: &(dyn Fn(usize) -> T + Sync)) -> Vec<T> {
     let next = AtomicUsize::new(0);
     let mut done: Vec<(usize, T)> = thread::scope(|s| {
         let work = || {
@@ -58,7 +63,7 @@ pub fn each<T: Send>(n: usize, f: &(dyn Fn(usize) -> T + Sync)) -> Vec<T> {
                 out.push((i, f(i)));
             }
         };
-        let jobs: Vec<_> = (0..threads().min(n)).map(|_| s.spawn(work)).collect();
+        let jobs: Vec<_> = (0..threads().min(n).min(limit.max(1))).map(|_| s.spawn(work)).collect();
         jobs.into_iter().flat_map(|j| j.join().unwrap_or_else(|e| std::panic::resume_unwind(e))).collect()
     });
     done.sort_by_key(|d| d.0);
