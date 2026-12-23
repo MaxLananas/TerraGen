@@ -41,7 +41,8 @@ Zones de référence :
 | `src/job.rs`, `par.rs` | annulation, calcul sur tous les cœurs |
 | `src/estimate.rs`, `trace.rs` | durée probable d'une zone, mesures |
 | `src/projection.rs` | projection BTE, portée de Terra++ |
-| `src/schem.rs`, `app.rs`, `map.rs` | écriture du `.schem`, interface, carte |
+| `src/schem.rs`, `gzip.rs` | écriture du `.schem`, compression |
+| `src/app.rs`, `map.rs` | interface, carte |
 | `crates/mc-exporter` | copie du dépôt MC Exporter (modèles de blocs, aperçu 3D) |
 
 ## Règles de construction

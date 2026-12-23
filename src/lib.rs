@@ -2,6 +2,7 @@ pub mod app;
 pub mod build;
 pub mod estimate;
 pub mod ground;
+pub mod gzip;
 pub mod house;
 pub mod ign;
 pub mod job;
