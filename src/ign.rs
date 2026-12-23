@@ -43,18 +43,26 @@ fn mercator(lon: f64, lat: f64) -> [f64; 2] {
     [EARTH * lon.to_radians(), EARTH * lat.to_radians().tan().asinh()]
 }
 
-/// Requête OpenStreetMap : plusieurs serveurs Overpass publics se relaient, le premier qui répond l'emporte.
+/// Serveurs Overpass publics, le principal d'abord.
+const OVERPASS: [&str; 4] = [
+    "https://overpass-api.de/api/interpreter",
+    "https://overpass.kumi.systems/api/interpreter",
+    "https://overpass.private.coffee/api/interpreter",
+    "https://maps.mail.ru/osm/tools/overpass/api/interpreter",
+];
+/// Dernier échec de chaque serveur : ceux qui viennent de faillir passent après les autres.
+static FAILED: Mutex<[Option<Instant>; 4]> = Mutex::new([None; 4]);
+
+/// Ordre des demandes. Le serveur principal refuse celles trop rapprochées : on y revient entre les autres.
+fn turns(failed: &[Option<Instant>; 4], now: Instant) -> [usize; 6] {
+    let mut order = [0, 1, 2, 3];
+    order.sort_by_key(|&k| failed[k].filter(|t| now.duration_since(*t) < Duration::from_secs(300)));
+    let [a, b, c, d] = order;
+    [a, b, c, 0, d, 0]
+}
+
+/// Requête OpenStreetMap : plusieurs serveurs se relaient, le premier qui répond l'emporte.
 pub fn openstreetmap(query: &str) -> Result<Value> {
-    const MAIN: &str = "https://overpass-api.de/api/interpreter";
-    // Le serveur principal refuse les demandes trop rapprochées : on y revient entre les autres.
-    const SERVERS: [&str; 6] = [
-        MAIN,
-        "https://overpass.kumi.systems/api/interpreter",
-        "https://overpass.private.coffee/api/interpreter",
-        MAIN,
-        "https://maps.mail.ru/osm/tools/overpass/api/interpreter",
-        MAIN,
-    ];
     /// Silence au bout duquel on interroge aussi le serveur suivant.
     const SILENCE: Duration = Duration::from_secs(4);
     // Les serveurs surchargés renvoient parfois une page d'erreur avec un code 200.
@@ -65,31 +73,36 @@ pub fn openstreetmap(query: &str) -> Result<Value> {
         let (sender, receiver) = std::sync::mpsc::channel();
         // Les demandes encore en route s'arrêtent dès qu'une réponse est bonne.
         let race = CancelOnDrop(Token::child());
-        let ask = |server: &'static str| {
+        let ask = |k: usize| {
+            let server = OVERPASS[k];
             let (sender, query, token) = (sender.clone(), query.to_string(), race.0.clone());
             std::thread::spawn(move || {
                 if let job::Outcome::Completed(data) = job::run(token, || net::post(server, &query)) {
-                    let _ = sender.send(Some(data));
+                    let _ = sender.send((k, Some(data)));
                 } else {
-                    let _ = sender.send(None);
+                    let _ = sender.send((k, None));
                 }
             });
         };
+        let note = |k: usize, at: Option<Instant>| FAILED.lock().unwrap_or_else(PoisonError::into_inner)[k] = at;
         let start = Instant::now();
+        let turns = turns(&FAILED.lock().unwrap_or_else(PoisonError::into_inner), start);
         let (mut asked, mut answered, mut next) = (0, 0, start);
-        while answered < SERVERS.len() && start.elapsed() < Duration::from_secs(70) {
+        while answered < turns.len() && start.elapsed() < Duration::from_secs(70) {
             job::check();
             // Un refus fait passer tout de suite au serveur suivant.
-            if asked < SERVERS.len() && (Instant::now() >= next || asked == answered) {
-                ask(SERVERS[asked]);
+            if asked < turns.len() && (Instant::now() >= next || asked == answered) {
+                ask(turns[asked]);
                 asked += 1;
                 next = Instant::now() + SILENCE;
             }
-            let Ok(answer) = receiver.recv_timeout(Duration::from_millis(50)) else { continue };
+            let Ok((k, answer)) = receiver.recv_timeout(Duration::from_millis(50)) else { continue };
             answered += 1;
             if let Some(data) = answer.filter(|d| valid(d).is_some()) {
+                note(k, None);
                 return Ok(data);
             }
+            note(k, Some(Instant::now()));
         }
         Err("aucun serveur OpenStreetMap ne répond".into())
     })?;
@@ -333,31 +346,43 @@ impl Raster {
     }
 }
 
+/// Le serveur rend au plus `PAGE` objets, sans ordre garanti d'une page à l'autre : une emprise trop riche est
+/// coupée en quatre plutôt que feuilletée, pour n'en perdre aucun.
+fn features(layer: &str, b: Bounds, depth: usize) -> Result<Vec<Value>> {
+    const PAGE: usize = 5000;
+    let url = format!(
+        "https://data.geopf.fr/wfs/ows?SERVICE=WFS&VERSION=2.0.0&REQUEST=GetFeature\
+         &OUTPUTFORMAT=application/json&SRSNAME=EPSG:4326&COUNT={PAGE}&TYPENAMES={layer}\
+         &BBOX={},{},{},{},urn:ogc:def:crs:EPSG::4326",
+        b.lat0, b.lon0, b.lat1, b.lon1
+    );
+    let mut json: Value = serde_json::from_slice(&net::fetch(&url, Kind::Json)?)?;
+    let Some(Value::Array(found)) = json.get_mut("features").map(Value::take) else {
+        return Err("réponse WFS inattendue".into());
+    };
+    if found.len() < PAGE {
+        return Ok(found);
+    }
+    if depth == 8 {
+        return Err(format!("trop d'objets au même endroit dans {layer}").into());
+    }
+    let quarters = quarters(b);
+    let parts = par::each_on(2, 4, &|k| features(layer, quarters[k], depth + 1).map_err(|e| e.to_string()));
+    Ok(parts.into_iter().collect::<std::result::Result<Vec<_>, _>>()?.concat())
+}
+
+fn quarters(b: Bounds) -> [Bounds; 4] {
+    let (lon, lat) = ((b.lon0 + b.lon1) / 2., (b.lat0 + b.lat1) / 2.);
+    [(b.lon0, lon, b.lat0, lat), (lon, b.lon1, b.lat0, lat), (b.lon0, lon, lat, b.lat1), (lon, b.lon1, lat, b.lat1)]
+        .map(|(lon0, lon1, lat0, lat1)| Bounds { lon0, lat0, lon1, lat1 })
+}
+
 /// Bâtiments d'une couche WFS dans l'emprise.
 pub fn buildings(layer: &str, b: Bounds) -> Result<Vec<Footprint>> {
-    const PAGE: usize = 5000;
-    let mut features = Vec::new();
-    for page in 0.. {
-        let mut url = format!(
-            "https://data.geopf.fr/wfs/ows?SERVICE=WFS&VERSION=2.0.0&REQUEST=GetFeature\
-             &OUTPUTFORMAT=application/json&SRSNAME=EPSG:4326&COUNT={PAGE}&TYPENAMES={layer}\
-             &BBOX={},{},{},{},urn:ogc:def:crs:EPSG::4326",
-            b.lat0, b.lon0, b.lat1, b.lon1
-        );
-        // La première page garde son adresse, donc le cache déjà sur disque.
-        if page > 0 {
-            url += &format!("&STARTINDEX={}", page * PAGE);
-        }
-        let mut json: Value = serde_json::from_slice(&net::fetch(&url, Kind::Json)?)?;
-        let Some(Value::Array(found)) = json.get_mut("features").map(Value::take) else {
-            return Err("réponse WFS inattendue".into());
-        };
-        let full = found.len() >= PAGE;
-        features.extend(found);
-        if !full {
-            break;
-        }
-    }
+    let mut features = features(layer, b, 0)?;
+    // Un objet à cheval sur deux morceaux est rendu deux fois.
+    let mut seen = std::collections::HashSet::new();
+    features.retain(|f| seen.insert(f["geometry"].to_string()));
     let ring = |r: &Value| -> Vec<[f64; 2]> {
         r.as_array().into_iter().flatten().filter_map(|c| Some([c[0].as_f64()?, c[1].as_f64()?])).collect()
     };
@@ -392,6 +417,24 @@ mod tests {
         assert_eq!(coordinates("48.8862 2.3385"), Some([2.3385, 48.8862]));
         assert_eq!(coordinates("10 rue Lepic 75018"), None);
         assert_eq!(coordinates("10 75001"), None);
+    }
+
+    #[test]
+    fn un_serveur_en_panne_passe_apres_les_autres() {
+        let now = Instant::now();
+        assert_eq!(turns(&[None; 4], now), [0, 1, 2, 0, 3, 0]);
+        let before = now.checked_sub(Duration::from_secs(20)).unwrap_or(now);
+        assert_eq!(turns(&[Some(before), Some(now), None, None], now), [2, 3, 0, 0, 1, 0]);
+        // Une panne ancienne est oubliée.
+        assert_eq!(turns(&[Some(before), None, None, None], before + Duration::from_secs(301)), [0, 1, 2, 0, 3, 0]);
+    }
+
+    #[test]
+    fn quatre_quarts_couvrent_l_emprise() {
+        let b = Bounds { lon0: 2., lat0: 48., lon1: 4., lat1: 49. };
+        let area = |b: &Bounds| (b.lon1 - b.lon0) * (b.lat1 - b.lat0);
+        assert!((quarters(b).iter().map(area).sum::<f64>() - area(&b)).abs() < 1e-12);
+        assert!(quarters(b).iter().all(|q| (area(q) - 0.5).abs() < 1e-12));
     }
 
     #[test]

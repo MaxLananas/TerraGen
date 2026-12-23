@@ -104,6 +104,11 @@ pub fn encode(scene: &Scene, version: Option<i32>) -> Result<Vec<u8>> {
     let total = |b: usize| counts.iter().map(|c| c[b]).sum::<u64>();
     let mut used: Vec<(u64, usize)> = (0..world.states.len()).map(|b| (total(b), b)).filter(|u| u.0 > 0).collect();
     used.sort_by_key(|&(n, b)| (std::cmp::Reverse(n), b));
+    // À longueur égale, l'ordre alphabétique : des noms voisins se compressent mieux.
+    let (common, rare) = used.split_at_mut(used.len().min(128));
+    for part in [common, rare] {
+        part.sort_by_key(|u| &world.states[u.1]);
+    }
     let mut rank = vec![0u16; world.states.len()];
     used.iter().enumerate().for_each(|(k, &(_, b))| rank[b] = k as u16);
 

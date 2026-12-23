@@ -218,7 +218,9 @@ fn inspect(s: &Scene, reg: &Registry) -> Vec<String> {
     bad
 }
 
-const KEPT: [usize; 9] = [5, 41, 31, 7, 9, 33, 47, 13, 18];
+const KEPT: [usize; 7] = [7, 37, 59, 71, 69, 3, 1];
+/// Zones déjà vues en défaut : bords de mer, et villes sans aucun bâtiment.
+const AGAIN: [usize; 21] = [7, 31, 37, 39, 51, 53, 59, 65, 89, 1, 3, 9, 69, 71, 79, 13, 15, 49, 73, 83, 81];
 
 fn pack(data: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
@@ -317,12 +319,14 @@ fn attempt(zone: &Zone, reg: &Registry, catalog: &Catalog, sizes: &Mutex<[usize;
     let hot = start.elapsed().as_secs_f64();
     let (y0, y1) = scene.y_range();
     let photos = scene.photos.as_ref().map_or("-".into(), |p| format!("{}/{}", p.downloaded, p.eligible));
+    let wet = scene.columns.iter().flatten().filter(|c| c.water.is_some()).count();
     let mut line = format!(
-        "{} : {}×{}×{} bat {} (-{}) arb {} ph {photos} {cold:.0}s/{hot:.1}s {}→{}k {packing:.1}s",
+        "{} : {}×{}×{} eau {} % bat {} (-{}) arb {} ph {photos} {cold:.0}s/{hot:.1}s {}→{}k {packing:.1}s",
         zone.name,
         scene.width,
         y1 - y0 + 1,
         scene.length,
+        100 * wet / scene.columns.len(),
         scene.buildings.len(),
         scene.ignored,
         scene.trees.count,
@@ -337,10 +341,10 @@ fn attempt(zone: &Zone, reg: &Registry, catalog: &Catalog, sizes: &Mutex<[usize;
 
 #[test]
 fn zones_au_hasard() {
-    let range = std::env::var("TERRAGEN_VAGUE").unwrap_or("48-89".into());
+    let range = std::env::var("TERRAGEN_VAGUE").unwrap_or("90-135".into());
     let (first, last) = range.split_once('-').expect("première-dernière");
     let (first, last): (usize, usize) = (first.parse().unwrap(), last.parse().unwrap());
-    let list: Vec<usize> = if cfg!(windows) { KEPT.to_vec() } else { [18, 30].into_iter().chain(first..=last).collect() };
+    let list: Vec<usize> = if cfg!(windows) { KEPT.to_vec() } else { AGAIN.into_iter().chain(first..=last).collect() };
     let first = 0;
     let last = list.len() - 1;
     // Où un calcul a paniqué : le message seul ne le dit pas.

@@ -191,20 +191,31 @@ pub fn build(zone: &[[f64; 2]], y_offset: i32, catalog: Option<&Catalog>, report
         let b = par::spawn(s, || wait.track("BD TOPO", || ign::buildings("BDTOPO_V3:batiment", wfs)));
         (par::join(a), par::join(b))
     });
-    let shape = |f: &Footprint| -> Result<Shape> {
-        let rings = project(&f.rings)?;
-        Ok(Shape { cells: fill(&rings), rings })
+    let (cadastre, bdtopo) = (cadastre?, bdtopo?);
+    // Un bâtiment qui déborde de la projection n'empêche pas de construire les autres.
+    let shape = |f: &Footprint| {
+        let rings = project(&f.rings).ok()?;
+        Some(Shape { cells: fill(&rings), rings })
     };
+    let parcels: Vec<Option<Shape>> = par::map(cadastre.len(), &|k| shape(&cadastre[k]));
+    let topo: Vec<Option<Shape>> = par::map(bdtopo.len(), &|k| shape(&bdtopo[k]));
 
     // Un bâtiment est retenu s'il est majoritairement dans la sélection.
     let inside: std::collections::HashSet<[i32; 2]> = fill(&selection).into_iter().collect();
-    let mut shapes = Vec::new();
-    for f in &cadastre? {
-        let s = shape(f)?;
-        if !s.cells.is_empty() && s.cells.iter().filter(|c| inside.contains(*c)).count() * 2 > s.cells.len() {
-            shapes.push(s);
-        }
-    }
+    let mostly = |s: &Shape| s.cells.iter().filter(|c| inside.contains(*c)).count() * 2 > s.cells.len();
+    let taken: std::collections::HashSet<[i32; 2]> =
+        parcels.iter().flatten().flat_map(|s| s.cells.iter().copied()).collect();
+    // Bâtiments récents ou publics que le cadastre ne connaît pas encore : la BD TOPO les donne.
+    let missing = bdtopo.iter().zip(&topo).filter_map(|(f, s)| {
+        let s = s.as_ref()?;
+        let real = f.props["etat_de_l_objet"].as_str().is_none_or(|e| e == "En service")
+            && f.props["construction_legere"].as_bool() != Some(true);
+        let new = s.cells.iter().filter(|c| taken.contains(*c)).count() * 10 < s.cells.len();
+        (real && new).then_some(s)
+    });
+    let (shapes, cut): (Vec<&Shape>, Vec<&Shape>) =
+        parcels.iter().flatten().chain(missing).filter(|s| !s.cells.is_empty()).partition(|s| mostly(s));
+    let cut = cut.iter().filter(|s| s.cells.iter().filter(|c| inside.contains(*c)).count() > 20).count();
 
     let all: Vec<[f64; 2]> =
         selection[0].iter().chain(shapes.iter().flat_map(|s| s.rings.iter().flatten())).copied().collect();
@@ -270,10 +281,9 @@ pub fn build(zone: &[[f64; 2]], y_offset: i32, catalog: Option<&Catalog>, report
 
     // Altitudes de gouttière de la BD TOPO, posées sur la grille.
     let mut reference = vec![f64::NAN; size];
-    let bdtopo = bdtopo?;
-    for f in &bdtopo {
-        if let Some(alt) = f.props["altitude_minimale_toit"].as_f64() {
-            for i in shape(f)?.cells.iter().filter_map(|c| grid.index(*c)) {
+    for (f, s) in bdtopo.iter().zip(&topo) {
+        if let (Some(alt), Some(s)) = (f.props["altitude_minimale_toit"].as_f64(), s) {
+            for i in s.cells.iter().filter_map(|c| grid.index(*c)) {
                 reference[i] = alt;
             }
         }
@@ -382,6 +392,11 @@ pub fn build(zone: &[[f64; 2]], y_offset: i32, catalog: Option<&Catalog>, report
                 "Pas encore de LiDAR HD sur {part} % de la zone : relief pris dans des relevés plus anciens, moins précis."
             ));
         }
+        if cut > 0 {
+            paint.warnings.push(format!(
+                "Bâtiments laissés de côté, car surtout hors de la zone : {cut}. Agrandissez-la pour les avoir."
+            ));
+        }
         // Sans photos, on construit quand même ; mais on le dit.
         let album = match par::join(album) {
             Outcome::Completed(album) => album,
@@ -424,8 +439,8 @@ pub fn build(zone: &[[f64; 2]], y_offset: i32, catalog: Option<&Catalog>, report
     // Fiche BD TOPO de chaque bâtiment : celle qui recouvre le plus de ses blocs.
     let (houses, tops) = if let Some(catalog) = catalog {
         let mut votes: Vec<std::collections::HashMap<usize, usize>> = vec![Default::default(); plans.len()];
-        for (k, f) in bdtopo.iter().enumerate() {
-            for i in shape(f)?.cells.iter().filter_map(|c| grid.index(*c)).filter(|&i| own[i] != NONE) {
+        for (k, s) in topo.iter().enumerate() {
+            for i in s.iter().flat_map(|s| &s.cells).filter_map(|c| grid.index(*c)).filter(|&i| own[i] != NONE) {
                 *votes[own[i] as usize].entry(k).or_default() += 1;
             }
         }
