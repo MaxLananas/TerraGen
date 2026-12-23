@@ -505,7 +505,7 @@ impl Album {
             let file = file.map_err(|_| LOST)?;
             pass(0);
             // Une vue ouverte est lourde : pas plus à la fois que de cœurs pour la lire.
-            let roofs = gate.pass(|| {
+            let roofs = gate.pass(|| -> std::result::Result<_, &'static str> {
                 let image = trace::time("photos : décodage", || image::load_from_memory(&file));
                 let image = image.map_err(|_| "illisibles")?.to_rgb8();
                 pass(1);
