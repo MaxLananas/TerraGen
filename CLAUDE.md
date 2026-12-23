@@ -1,0 +1,74 @@
+# TerraGen
+
+Application Rust (egui) : une zone de France choisie sur une carte devient un `.schem` à l'échelle 1:1, en projection BuildTheEarth.
+
+## Commandes
+
+```bash
+cargo build --release --examples --bins
+cargo test --release
+cargo clippy --release
+cargo fmt -p terragen          # jamais sur crates/mc-exporter
+./target/release/terragen gen out/zone.schem <lat,lon> <lat,lon> <lat,lon>...
+```
+
+Contrôle visuel, à faire après tout changement de rendu :
+
+```bash
+# Vue 3D : lacet 0 = face sud ; [x y z] = point visé ; [recul] = coupe ce qui est devant
+./target/release/examples/vue <in.schem> <out.png> <lacet> <tangage> [zoom] [x y z] [recul]
+# Garde chaque façade redressée avec ce qui y a été lu
+TERRAGEN_FACADES=<dossier existant> ./target/release/terragen gen ...
+```
+
+Zones de référence :
+- Place de Montmartre : `48.8862,2.3385 48.8862,2.3405 48.8874,2.3405 48.8874,2.3385`
+- Butte et Sacré-Cœur : `48.8846,2.3418 48.8846,2.3444 48.8876,2.3444 48.8876,2.3418`
+
+## Organisation
+
+| Fichier | Rôle |
+|---|---|
+| `src/build.rs` | assemble tout : relief, emprises, sol, bâtiments, arbres → `Scene` |
+| `src/ground.rs`, `relief.rs`, `water.rs`, `street.rs` | sol, terrasses et murs, eau, rues et bordures |
+| `src/house.rs` | murs, fenêtres, toits ; `copy` (façade photographiée), `imitate` (voisin) |
+| `src/photo.rs` | photos Panoramax : recalage sur la ligne de toits du LiDAR, redressement, lecture |
+| `src/trees.rs` | arbres du LiDAR → modèles de `assets/arbres.json.gz` |
+| `src/palette.rs` | couleur des blocs (OKLab), dégradés (`shades`) |
+| `src/ign.rs` | téléchargements et cache disque (`~/.cache/terragen`, `%LOCALAPPDATA%\terragen`) |
+| `src/projection.rs` | projection BTE, portée de Terra++ |
+| `src/schem.rs`, `app.rs`, `map.rs` | écriture du `.schem`, interface, carte |
+| `crates/mc-exporter` | copie du dépôt MC Exporter (modèles de blocs, aperçu 3D) |
+
+## Règles de construction
+
+- Un bloc se choisit pour sa **couleur**, jamais pour son nom ni ce qu'il représente.
+- Pas de mélange aléatoire sur un mur : dégradé vertical sombre → clair → sombre, tous les blocs de la même teinte. « Sombre » = le plus sombre de sa teinte.
+- Herbe : uniquement le dégradé de blocs déjà défini, peu de terre, pas de bûches.
+- Chemins : une seule ligne de dalles à chaque marche. Bordures et passages piétons : escaliers enfoncés dans le sol.
+- Terrasses : vrai mur et garde-corps. Eau : vraie profondeur.
+- Bâtiments : pas d'intérieur, blocs sombres derrière les fenêtres.
+- Fenêtres : trappes de fer et barres de l'End, ou murets `tall` d'un seul côté dans la teinte du mur.
+- Mur sans photo lisible : imite le voisin photographié côté rue, reste nu côté cour.
+- Églises et monuments : jamais de fenêtres ni de portes d'immeuble.
+- Pas de motif répété partout : ce qui est visible doit venir des données.
+
+## Pièges
+
+- `trapdoor[facing=north,open=true]` : le panneau est du côté **sud** de la case.
+- Les photos doivent rester compressées en mémoire : des centaines de vues ouvertes saturent la RAM.
+- Overpass refuse les demandes rapprochées, d'où les relances espacées dans `ign::openstreetmap`.
+- L'IGN renvoie parfois ses erreurs en XML avec un code 200.
+- `Scene::y_range` doit couvrir tout nouveau bloc ajouté.
+- Le collage se fait avec `//paste -o -m !structure_void`.
+
+## Conventions
+
+- Commentaires, interface et messages en français ; README en anglais.
+- Commentaires courts, qui disent pourquoi.
+- Ne pas versionner `out/`, `cache/`, `arbres/`, ni aucune texture de Minecraft.
+- Commits sans ligne de co-auteur ni mention d'outil.
+
+## Publier une version
+
+Changer `version` dans `Cargo.toml`, pousser `main`, attendre que la compilation passe, puis créer la release `vX.Y.Z` : GitHub Actions y joint les exécutables Windows et Linux.
