@@ -7,6 +7,8 @@ use crate::ground::{Field, Site, neighbours, noise, quantile};
 use crate::ign::{self, Footprint};
 use crate::progress::{Report, Waiting};
 use crate::projection::from_geo;
+/// Parallélisation des boucles indépendantes (lissage des berges…).
+use crate::par;
 use crate::{Result, build};
 use std::collections::HashSet;
 
@@ -214,15 +216,16 @@ pub fn find(site: &Site, field: &Field, hints: &[Hint], scale: f64, report: Repo
     // Contours adoucis : ni dent, ni trou d'un seul bloc.
     for _ in 0..2 {
         let before = mask.clone();
-        for i in 0..n {
+        // Chaque case ne lit que `before` (instantané) : calcul en parallèle sans partage.
+        mask = par::map(n, &|i| {
             let c = [(i % w) as i32 + site.x0, (i / w) as i32 + site.z0];
             let (mut wet, mut all) = (0, 0);
             for j in build::around(c, 1).filter_map(|c| site.cell(field, c)) {
                 all += 1;
                 wet += before[j] as usize;
             }
-            mask[i] = !site.built[i] && 2 * wet > all;
-        }
+            !site.built[i] && 2 * wet > all
+        });
     }
     let mut height = site.ground.to_vec();
     // Taches isolées de CoSIA : fontaine, bâche ou ombre, pas un plan d'eau.

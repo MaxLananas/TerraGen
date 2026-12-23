@@ -5,6 +5,8 @@
 
 use crate::build;
 use crate::ground::{Field, Role, Site, Way, nearest, neighbours};
+/// Parallélisation des boucles indépendantes (relaxation, murs…).
+use crate::par;
 use std::collections::HashMap;
 
 #[derive(Default)]
@@ -36,13 +38,11 @@ fn straighten(site: &Site, field: &Field, height: &mut [f64], mapped: &[Vec<[f64
     }
     // Contre un bâtiment, la marche vient de la façade, pas d'un mur de terrasse.
     let free = |i: usize| !site.built[i] && neighbours(field, i).all(|j| !site.built[j]);
-    let seed: Vec<bool> = (0..n).map(|i| free(i) && site.slope[i] > if hinted[i] { 0.9 } else { 1.6 }).collect();
-    let steep: Vec<bool> = (0..n)
-        .map(|i| {
-            let near = || neighbours(field, i).any(|j| seed[j] || neighbours(field, j).any(|k| seed[k]));
-            seed[i] || (free(i) && site.slope[i] > 0.9 && near())
-        })
-        .collect();
+    let seed: Vec<bool> = par::map(n, &|i| free(i) && site.slope[i] > if hinted[i] { 0.9 } else { 1.6 });
+    let steep: Vec<bool> = par::map(n, &|i| {
+        let near = || neighbours(field, i).any(|j| seed[j] || neighbours(field, j).any(|k| seed[k]));
+        seed[i] || (free(i) && site.slope[i] > 0.9 && near())
+    });
 
     let mut wall = vec![false; n];
     for cells in field.components(&steep) {
@@ -92,11 +92,15 @@ fn straighten(site: &Site, field: &Field, height: &mut [f64], mapped: &[Vec<[f64
 /// Lissage par diffusion : l'altitude s'étale entre voisins, sauf à travers un mur et sur les colonnes fixées.
 fn relax(field: &Field, height: &mut [f64], open: &[[bool; 2]], fixed: &[bool], rounds: usize) {
     let w = field.w;
-    let mut next = height.to_vec();
+    let n = height.len();
+    // Chaque tour est une itération de Jacobi purement locale : on lit `height`
+    // (invariant) et on écrit dans un tampon propre à chaque case, donc le
+    // résultat est identique au balayage séquentiel, simplement réparti sur tous
+    // les cœurs.
     for _ in 0..rounds {
-        for i in 0..height.len() {
+        let updated: Vec<f64> = par::map(n, &|i| {
             if fixed[i] {
-                continue;
+                return height[i];
             }
             let mut flow = 0.;
             if open[i][0] {
@@ -111,9 +115,9 @@ fn relax(field: &Field, height: &mut [f64], open: &[[bool; 2]], fixed: &[bool], 
             if i >= w && open[i - w][1] {
                 flow += height[i - w] - height[i];
             }
-            next[i] = height[i] + 0.2 * flow;
-        }
-        height.copy_from_slice(&next);
+            height[i] + 0.2 * flow
+        });
+        height.copy_from_slice(&updated);
     }
 }
 
@@ -280,7 +284,7 @@ pub struct Sides {
 pub fn sides(site: &Site, field: &Field, level: &[i32], steep: &[bool], walked: &dyn Fn(usize) -> bool) -> Sides {
     let n = level.len();
     let low: Vec<i32> =
-        (0..n).map(|i| neighbours(field, i).map(|j| level[j]).min().unwrap_or(level[i]).min(level[i])).collect();
+        par::map(n, &|i| neighbours(field, i).map(|j| level[j]).min().unwrap_or(level[i]).min(level[i]));
     // En diagonale aussi, pour que la rambarde soit continue.
     let near = |i: usize, r: i32| build::around(site.place(field, i), r).filter_map(|c| site.cell(field, c));
     let edge = |i: usize| near(i, 1).any(|j| level[i] - level[j] >= 2 && (steep[i] || steep[j]));
@@ -290,7 +294,7 @@ pub fn sides(site: &Site, field: &Field, level: &[i32], steep: &[bool], walked: 
         short.flatten().for_each(|i| mask[i] = false);
         mask
     };
-    let wall = long((0..n).map(|i| !site.built[i] && edge(i)).collect(), 6);
+    let wall = long(par::map(n, &|i| !site.built[i] && edge(i)), 6);
     let rail = (0..n)
         .map(|i| {
             wall[i]

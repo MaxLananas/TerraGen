@@ -7,6 +7,8 @@
 
 use crate::ign::{self, Bounds};
 use crate::palette::{self, Block, Catalog, Lab};
+/// Parallélisation des boucles indépendantes (projection, teintes, ombres…).
+use crate::par;
 use crate::progress::{Report, Waiting};
 use crate::projection::from_geo;
 use crate::street::{self, Mark, Plan, Zone};
@@ -473,12 +475,9 @@ impl Field {
         let mut best = (0., 0., 0.);
         let mut search = |angles: &[f64], slopes: &[f64]| {
             let tries: Vec<(f64, f64)> = angles.iter().flat_map(|a| slopes.iter().map(move |s| (*a, *s))).collect();
-            let found = std::thread::scope(|s| {
-                let jobs: Vec<_> = tries
-                    .chunks(tries.len().div_ceil(4))
-                    .map(|c| s.spawn(|| c.iter().map(|&(a, k)| (score(a, k), a, k)).collect::<Vec<_>>()))
-                    .collect();
-                jobs.into_iter().flat_map(|j| j.join().unwrap()).collect::<Vec<_>>()
+            let found = par::map(tries.len(), &|idx| {
+                let (a, k) = tries[idx];
+                (score(a, k), a, k)
             });
             best = found.into_iter().chain([best]).max_by(|a, b| a.0.total_cmp(&b.0)).unwrap();
             best
@@ -558,21 +557,19 @@ pub fn paint(site: &Site, catalog: &Catalog, report: Report) -> Result<Paint> {
 
     // La carte est lissée : aux limites, un mélange de deux couleurs ressemble à une troisième classe.
     // La classe majoritaire autour de chaque bloc élimine ces faux liserés.
-    let legend: Vec<Option<[u8; 3]>> = site.geo.iter().map(|p| cosia.sample(p[0], p[1])).collect();
-    let raw: Vec<Role> = legend.iter().map(|c| c.map_or(Role::Lawn, land)).collect();
-    let mut classes: Vec<Role> = (0..n)
-        .map(|i| {
-            let (x, z) = ((i % field.w) as i32 + site.x0, (i / field.w) as i32 + site.z0);
-            let mut votes: Vec<(usize, Role)> = Vec::new();
-            for j in build::around([x, z], 1).filter_map(|c| site.cell(&field, c)) {
-                match votes.iter_mut().find(|v| v.1 == raw[j]) {
-                    Some(v) => v.0 += 1,
-                    None => votes.push((1, raw[j])),
-                }
+    let legend: Vec<Option<[u8; 3]>> = par::map(n, &|i| cosia.sample(site.geo[i][0], site.geo[i][1]));
+    let raw: Vec<Role> = par::map(n, &|i| legend[i].map_or(Role::Lawn, land));
+    let mut classes: Vec<Role> = par::map(n, &|i| {
+        let (x, z) = ((i % field.w) as i32 + site.x0, (i / field.w) as i32 + site.z0);
+        let mut votes: Vec<(usize, Role)> = Vec::new();
+        for j in build::around([x, z], 1).filter_map(|c| site.cell(&field, c)) {
+            match votes.iter_mut().find(|v| v.1 == raw[j]) {
+                Some(v) => v.0 += 1,
+                None => votes.push((1, raw[j])),
             }
-            votes.into_iter().max().unwrap().1
-        })
-        .collect();
+        }
+        votes.into_iter().max().unwrap().1
+    });
 
     let hints: Vec<Hint> = classes
         .iter()
@@ -768,32 +765,30 @@ pub fn paint(site: &Site, catalog: &Catalog, report: Report) -> Result<Paint> {
     });
 
     // Teinte moyenne de chaque bloc, en lumière linéaire.
-    let top: Vec<f64> = (0..n).map(|i| site.surface[i].unwrap_or(site.ground[i])).collect();
-    let rgb: Vec<Option<[f64; 3]>> = (0..n)
-        .map(|i| {
-            let east = if (i + 1) % field.w == 0 { i - 1 } else { i };
-            let south = if i + field.w >= n { i - field.w } else { i };
-            let step = |k: usize| {
-                [site.geo[east + 1][k] - site.geo[east][k], site.geo[south + field.w][k] - site.geo[south][k]]
-            };
-            let (u, v) = (step(0), step(1));
-            let mut sum = [0.; 3];
-            for a in 0..25 {
-                let (dx, dz) = ((a % 5) as f64 / 5. - 0.4, (a / 5) as f64 / 5. - 0.4);
-                let p = photo.sample(site.geo[i][0] + dx * u[0] + dz * u[1], site.geo[i][1] + dx * v[0] + dz * v[1])?;
-                (0..3).for_each(|k| sum[k] += palette::linear(p[k]) / 25.);
-            }
-            Some(sum)
-        })
-        .collect();
+    let top: Vec<f64> = par::map(n, &|i| site.surface[i].unwrap_or(site.ground[i]));
+    let rgb: Vec<Option<[f64; 3]>> = par::map(n, &|i| {
+        let east = if (i + 1) % field.w == 0 { i - 1 } else { i };
+        let south = if i + field.w >= n { i - field.w } else { i };
+        let step = |k: usize| {
+            [site.geo[east + 1][k] - site.geo[east][k], site.geo[south + field.w][k] - site.geo[south][k]]
+        };
+        let (u, v) = (step(0), step(1));
+        let mut sum = [0.; 3];
+        for a in 0..25 {
+            let (dx, dz) = ((a % 5) as f64 / 5. - 0.4, (a / 5) as f64 / 5. - 0.4);
+            let p = photo.sample(site.geo[i][0] + dx * u[0] + dz * u[1], site.geo[i][1] + dx * v[0] + dz * v[1])?;
+            (0..3).for_each(|k| sum[k] += palette::linear(p[k]) / 25.);
+        }
+        Some(sum)
+    });
     let hard = |r: Role| matches!(r, Role::Road | Role::Paved | Role::Walk | Role::Track);
     let clear: Vec<bool> =
-        (0..n).map(|i| rgb[i].is_some() && top[i] - site.ground[i] < 0.6 && kind[i].0 != Role::Shade).collect();
+        par::map(n, &|i| rgb[i].is_some() && top[i] - site.ground[i] < 0.6 && kind[i].0 != Role::Shade);
     let light = |c: Option<[f64; 3]>| c.map_or(0., |c| palette::oklab(c)[0]);
 
     // Ombres : géométrie du LiDAR, puis la photo tranche au bord, où le calcul est imprécis.
-    let lights: Vec<f64> = rgb.iter().map(|c| light(*c)).collect();
-    let samples: Vec<bool> = (0..n).map(|i| clear[i] && hard(kind[i].0)).collect();
+    let lights: Vec<f64> = par::map(n, &|i| light(rgb[i]));
+    let samples: Vec<bool> = par::map(n, &|i| clear[i] && hard(kind[i].0));
     report("Couleurs de la photo", "recherche du soleil pour effacer les ombres");
     let mut shade = field.sun(site.ground, &top, &lights, &samples).unwrap_or_else(|| {
         warnings
@@ -823,12 +818,10 @@ pub fn paint(site: &Site, catalog: &Catalog, report: Report) -> Result<Paint> {
         }
     }
     let fallback = gains.get(&Role::Road).or(gains.get(&Role::Paved)).copied().unwrap_or([1.; 3]);
-    let color: Vec<Lab> = (0..n)
-        .map(|i| {
-            let gain = if shade[i] { *gains.get(&kind[i].0).unwrap_or(&fallback) } else { [1.; 3] };
-            rgb[i].map_or([0.; 3], |c| palette::oklab(std::array::from_fn(|k| (c[k] * gain[k]).min(1.))))
-        })
-        .collect();
+    let color: Vec<Lab> = par::map(n, &|i| {
+        let gain = if shade[i] { *gains.get(&kind[i].0).unwrap_or(&fallback) } else { [1.; 3] };
+        rgb[i].map_or([0.; 3], |c| palette::oklab(std::array::from_fn(|k| (c[k] * gain[k]).min(1.))))
+    });
 
     // Prairie : un seul dégradé, du vert à la terre. La photo dit où l'herbe est usée ; ailleurs, elle ondule.
     let mut out = Paint { cells: vec![0; n], ..Default::default() };
@@ -1051,4 +1044,32 @@ pub fn neighbours(field: &Field, i: usize) -> impl Iterator<Item = usize> + use<
     [(x > 0).then(|| i - 1), (x + 1 < w).then(|| i + 1), (z > 0).then(|| i - w), (z + 1 < l).then(|| i + w)]
         .into_iter()
         .flatten()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Les fonctions de bruit sont déterministes et restent dans [0, 1[ : elles
+    /// alimentent le choix des blocs, donc leur stabilité protège le rendu.
+    #[test]
+    fn bruit_deterministe_et_borne() {
+        assert_eq!(noise(1.5, 2.25, 7), noise(1.5, 2.25, 7));
+        assert_eq!(hash(12, 34, 5), hash(12, 34, 5));
+        for _ in 0..200 {
+            let n = noise(3.1, 9.7, 11);
+            let h = hash(7, 8, 11);
+            assert!(n >= 0.0 && n <= 1.0, "bruit hors borne : {n}");
+            assert!(h >= 0.0 && h <= 1.0, "hash hors borne : {h}");
+        }
+    }
+
+    #[test]
+    fn quantile_mediane() {
+        let mut v = vec![3., 1., 2., 5., 4.];
+        assert_eq!(quantile(&mut v, 0.5), 3.);
+        let mut v = vec![10., 20., 30.];
+        assert_eq!(quantile(&mut v, 0.), 10.);
+        assert_eq!(quantile(&mut v, 1.), 30.);
+    }
 }

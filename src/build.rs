@@ -8,6 +8,8 @@ use crate::palette::{self, Catalog};
 use crate::photo::Album;
 use crate::progress::{Report, Waiting};
 use crate::projection::{from_geo, to_geo};
+/// Parallélisation des boucles indépendantes (projection, échantillonnage LiDAR).
+use crate::par;
 use crate::trees::{self, Decor};
 
 const MAX_SIDE: i32 = 800;
@@ -200,13 +202,16 @@ pub fn build(zone: &[[f64; 2]], y_offset: i32, catalog: Option<&Catalog>, report
     }
     let size = (grid.w * grid.l) as usize;
 
-    let mut geo = Vec::with_capacity(size);
-    for z in 0..grid.l {
-        for x in 0..grid.w {
-            let p = to_geo((x0 + x) as f64 + 0.5, (z0 + z) as f64 + 0.5);
-            geo.push(p.ok_or("point hors de France métropolitaine")?);
-        }
-    }
+    // Projection de la grille de blocs : chaque colonne est indépendante.
+    let projected: Vec<Option<[f64; 2]>> = par::map(size, &|i| {
+        let x = (i % grid.w as usize) as i32;
+        let z = (i / grid.w as usize) as i32;
+        to_geo((x0 + x) as f64 + 0.5, (z0 + z) as f64 + 0.5)
+    });
+    let geo: Vec<[f64; 2]> = projected
+        .into_iter()
+        .map(|p| p.ok_or("point hors de France métropolitaine"))
+        .collect::<std::result::Result<_, _>>()?;
     let (lon, lat) = (range(&geo, 0), range(&geo, 1));
     const MARGIN: f64 = 3e-5;
     let bounds = Bounds { lon0: lon.0 - MARGIN, lat0: lat.0 - MARGIN, lon1: lon.1 + MARGIN, lat1: lat.1 + MARGIN };
@@ -217,20 +222,21 @@ pub fn build(zone: &[[f64; 2]], y_offset: i32, catalog: Option<&Catalog>, report
         (a.join().unwrap(), b.join().unwrap())
     });
     let (mnt, mns) = (mnt?, mns?);
-    let ground: Vec<f64> = geo
-        .iter()
-        .map(|p| mnt.sample(p[0], p[1]).ok_or("pas de LiDAR HD sur toute la zone"))
-        .collect::<std::result::Result<_, _>>()?;
+    let ground: Vec<f64> = {
+        let sampled: Vec<Option<f64>> = par::map(size, &|i| mnt.sample(geo[i][0], geo[i][1]));
+        sampled
+            .into_iter()
+            .map(|h| h.ok_or("pas de LiDAR HD sur toute la zone"))
+            .collect::<std::result::Result<_, _>>()?
+    };
     // Dénivelé d'un bord à l'autre de chaque bloc.
-    let slope: Vec<f64> = (0..size)
-        .map(|i| {
-            let p = [(i as i32 % grid.w + x0) as f64 + 0.5, (i as i32 / grid.w + z0) as f64 + 0.5];
-            let at = |dx: f64, dz: f64| to_geo(p[0] + dx, p[1] + dz).and_then(|g| mnt.sample(g[0], g[1]));
-            let gap = |a: Option<f64>, b: Option<f64>| a.zip(b).map_or(0., |(a, b)| a - b);
-            gap(at(0.5, 0.), at(-0.5, 0.)).hypot(gap(at(0., 0.5), at(0., -0.5)))
-        })
-        .collect();
-    let surface: Vec<Option<f64>> = geo.iter().map(|p| mns.sample(p[0], p[1])).collect();
+    let slope: Vec<f64> = par::map(size, &|i| {
+        let p = [(i as i32 % grid.w + x0) as f64 + 0.5, (i as i32 / grid.w + z0) as f64 + 0.5];
+        let at = |dx: f64, dz: f64| to_geo(p[0] + dx, p[1] + dz).and_then(|g| mnt.sample(g[0], g[1]));
+        let gap = |a: Option<f64>, b: Option<f64>| a.zip(b).map_or(0., |(a, b)| a - b);
+        gap(at(0.5, 0.), at(-0.5, 0.)).hypot(gap(at(0., 0.5), at(0., -0.5)))
+    });
+    let surface: Vec<Option<f64>> = par::map(size, &|i| mns.sample(geo[i][0], geo[i][1]));
 
     // Altitudes de gouttière de la BD TOPO, posées sur la grille.
     let mut reference = vec![f64::NAN; size];
