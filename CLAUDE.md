@@ -32,6 +32,8 @@ Zones de référence :
 | `src/build.rs` | assemble tout : relief, emprises, sol, bâtiments, arbres → `Scene` |
 | `src/ground.rs`, `relief.rs`, `water.rs`, `street.rs` | sol, terrasses et murs, eau, rues et bordures |
 | `src/house.rs` | murs, fenêtres, toits ; `copy` (façade photographiée), `imitate` (voisin) |
+| `src/roof.rs` | toits : points du LiDAR → pans plans, redressés sur les façades |
+| `src/bays.rs` | fenêtres lues → grille d’étages et de travées |
 | `src/photo.rs` | photos Panoramax : recalage sur la ligne de toits du LiDAR, redressement, lecture |
 | `src/trees.rs` | arbres du LiDAR → modèles de `assets/arbres.json.gz` |
 | `src/palette.rs` | couleur des blocs (OKLab), dégradés (`shades`) |

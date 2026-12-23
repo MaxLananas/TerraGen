@@ -395,7 +395,7 @@ impl Town<'_> {
 
     fn looks(&self, id: u32, shell: &Shell) -> Vec<Look> {
         let look = |(front, reading): (&Front, &Option<Reading>)| {
-            let reading = reading.as_ref().filter(|r| r.sure)?;
+            let reading = reading.as_ref().filter(|r| r.sure && bays(r).clear)?;
             let mut holes: Vec<_> = reading.holes.iter().collect();
             holes.sort_by(|a, b| a.x[0].total_cmp(&b.x[0]));
             let mid = |h: &crate::photo::Hole| [(h.x[0] + h.x[1]) / 2., (h.y[0] + h.y[1]) / 2.];
@@ -764,7 +764,8 @@ impl Town<'_> {
         }
         let floor = |k: i32| base + 1 + (k as f64 * (rise - 1) as f64 / storeys as f64).round() as i32;
         let around = Around { town: self, eave, edge, tops, id, smooth };
-        let read = |k: usize| readings[k].as_ref().is_some_and(|r| r.legible);
+        // Un mur vu sans aucune ouverture est aveugle ; un fouillis de taches ne dit rien.
+        let read = |k: usize| readings[k].as_ref().is_some_and(|r| r.legible && (r.holes.is_empty() || bays(r).clear));
         let fake = |k: usize| fronts[k].street && !read(k);
         let main = (0..fronts.len()).filter(|&k| fake(k)).max_by_key(|&k| fronts[k].cells.len());
         let any = (0..fronts.len()).any(read);
@@ -784,18 +785,28 @@ impl Town<'_> {
             }
         }
         for (k, front) in fronts.iter().enumerate() {
-            if let Some(reading) = readings[k].as_ref().filter(|r| r.legible) {
-                around.copy(front, reading, pillar, site);
+            let mut rows = Vec::new();
+            if let Some(reading) = readings[k].as_ref().filter(|_| read(k)) {
+                rows = around.copy(front, reading, pillar, site);
                 // Étages du bas cachés à la photo par un petit bâtiment : même rythme que le reste.
                 if front.street && reading.low > base + 4 {
                     let look = nearest(front.cells[front.cells.len() / 2], true);
-                    around.imitate(front, look, storeys, &floor, None, reading.low, pillar, site);
+                    rows.extend(around.imitate(front, look, storeys, &floor, None, reading.low, pillar, site));
                 }
             } else if front.street {
                 let look = nearest(front.cells[front.cells.len() / 2], true);
                 let door =
                     (main == Some(k) && !any).then(|| ["dark_oak", "spruce", "oak"][(3. * luck(4)) as usize % 3]);
-                around.imitate(front, look, storeys, &floor, door, i32::MAX, pillar, site);
+                rows = around.imitate(front, look, storeys, &floor, door, i32::MAX, pillar, site);
+            }
+            // Immeuble haussmannien, reconnu à son comble de zinc : balcon à l'étage noble et sous la corniche.
+            rows.sort_unstable();
+            if mansard && !material.contains(['1', '2', '4']) && front.street && rows.len() >= 4 {
+                let noble = rows.iter().copied().find(|y| *y >= base + 6);
+                let last = rows.last().copied();
+                for y in noble.into_iter().chain(last.filter(|l| noble.is_some_and(|n| l - n >= 5))) {
+                    around.balcony(front, stairs, y, site);
+                }
             }
             let mine: Vec<i32> = shops.iter().filter(|s| s.0 == k).map(|s| s.1).collect();
             let paint = readings[k].as_ref().filter(|r| r.legible).map_or(&[][..], |r| &r.paint);
@@ -1014,6 +1025,11 @@ fn is_unique(nature: &str, usage: &str) -> bool {
         || !matches!(nature, "" | "Indifférenciée" | "Industriel, agricole ou commercial" | "Serre" | "Silo")
 }
 
+/// Étages et travées lus sur une photo.
+fn bays(reading: &Reading) -> crate::bays::Bays {
+    crate::bays::order(&reading.holes.iter().map(|h| (h.x, h.y)).collect::<Vec<_>>())
+}
+
 fn step(c: [i32; 2], s: [i32; 2], k: i32) -> [i32; 2] {
     [c[0] + k * s[0], c[1] + k * s[1]]
 }
@@ -1072,8 +1088,8 @@ impl Around<'_> {
         best.state.strip_prefix("minecraft:")?.strip_suffix("_trapdoor")
     }
 
-    /// Façade photographiée : chaque ouverture à sa place, celles d'un même étage au même niveau.
-    fn copy(&self, front: &Front, reading: &Reading, pillar: &Block, site: &mut Site) {
+    /// Façade photographiée : la grille d'étages et de travées qu'on y lit. Renvoie le bas des fenêtres par étage.
+    fn copy(&self, front: &Front, reading: &Reading, pillar: &Block, site: &mut Site) -> Vec<i32> {
         if std::env::var_os("TERRAGEN_FACADES").is_some() {
             let c = front.cells[front.cells.len() / 2];
             let g = to_geo(step(c, STEPS[front.out], 1)[0] as f64 + 0.5, step(c, STEPS[front.out], 1)[1] as f64 + 0.5);
@@ -1081,38 +1097,83 @@ impl Around<'_> {
             let (low, high) = (self.ground(front, n as i32 / 2) + 1, self.eave(front, n as i32 / 2) + 1);
             println!("FACADE {:.6}_{:.6}.png {} {} {} {n} {low} {high}", g[1], g[0], c[0], c[1], front.out);
         }
-        let mean = |v: [f64; 2]| (v[0] + v[1]) / 2.;
-        let level = |v: &mut Vec<f64>| {
-            v.sort_by(f64::total_cmp);
-            v[v.len() / 2]
-        };
-        let mut used: HashSet<(i32, i32)> = HashSet::new();
-        for h in &reading.holes {
-            let row = || reading.holes.iter().filter(|o| (mean(o.y) - mean(h.y)).abs() < 0.7);
-            let low = level(&mut row().map(|o| o.y[0]).collect());
-            let tall = level(&mut row().map(|o| o.y[1] - o.y[0]).collect());
-            // Même travée : même axe d'un étage à l'autre.
-            let column = reading.holes.iter().filter(|o| (mean(o.x) - mean(h.x)).abs() < 0.5);
-            let x = level(&mut column.map(|o| mean(o.x)).collect());
-            let (u, make) = self.fit(front, x, h.x[1] - h.x[0]);
-            let from = low.round() as i32;
-            let to = from + (tall.round() as i32).clamp(2, 3) - 1;
-            let w = if make == Make::Single { 1 } else { 2 };
-            // Trop près d'une autre ou du toit : on décale d'un bloc plutôt que de la perdre.
-            let n = front.cells.len() as i32;
-            let shifts = [(0, 0), (0, -1), (1, 0), (-1, 0), (1, -1), (-1, -1)];
-            let place = shifts.into_iter().find_map(|(right, up)| {
-                let (u, from, to) = (u + right, from + up, to + up);
-                let free = (u - 1..=u + w).all(|v| (from - 1..=to).all(|y| !used.contains(&(v, y))));
+        let bays = bays(reading);
+        // Des volets partout ou nulle part.
+        let mut painted: Vec<Lab> = reading.holes.iter().filter_map(|h| h.shutters).collect();
+        painted.sort_by(|a, b| a[0].total_cmp(&b[0]));
+        let shutters = (5 * painted.len() > 2 * reading.holes.len()).then(|| painted[painted.len() / 2]);
+        let shutters = shutters.and_then(|c| self.shutter(c));
+        let n = front.cells.len() as i32;
+        let mut rows: Vec<(i32, i32)> = Vec::new();
+        for &(low, tall) in &bays.rows {
+            let above = rows.last().map_or(i32::MIN, |r| r.1 + 2);
+            let from = (low.round() as i32).max(above);
+            rows.push((from, from + (tall.round() as i32).clamp(2, 3) - 1));
+        }
+        let mut taken = i32::MIN;
+        let mut lowest = Vec::new();
+        for (j, &(x, wide)) in bays.columns.iter().enumerate() {
+            // Toute la travée se décale d'un bloc si elle touche la précédente ou un pli du mur.
+            let place = [0., 1., -1.].into_iter().find_map(|right| {
+                let (u, make) = self.fit(front, x + right, wide);
+                let w = if make == Make::Single { 1 } else { 2 };
                 let flat = u >= 0 && u + w <= n && self.row(front, u) == self.row(front, u + w - 1);
-                (free && flat && self.open(front, u, w, from, to)).then_some((u, from, to))
+                (flat && u > taken).then_some((u, w, make))
             });
-            if let Some((u, from, to)) = place {
-                (u..u + w).for_each(|v| (from..=to).for_each(|y| _ = used.insert((v, y))));
-                let shutters = h.shutters.and_then(|c| self.shutter(c));
-                self.window(site, front, &Window { u, from, to, make, shutters }, pillar);
+            let Some((u, w, make)) = place else { continue };
+            taken = u + w;
+            for &(i, _) in bays.open.iter().filter(|o| o.1 == j) {
+                let (from, to) = rows[i];
+                // Au ras du sol ou de la corniche, un bloc de moins plutôt que pas de fenêtre.
+                let tries = [(from, to), (from, to - 1), (from + 1, to), (from - 1, to - 1)];
+                if let Some((from, to)) = tries.into_iter().find(|&(a, b)| b > a && self.open(front, u, w, a, b)) {
+                    self.window(site, front, &Window { u, from, to, make, shutters }, pillar);
+                    lowest.push(from);
+                }
             }
         }
+        lowest.sort_unstable();
+        lowest.dedup_by(|b, a| *b - *a < 2);
+        lowest
+    }
+
+    /// Balcon filant : une dalle moulurée sous les fenêtres, et son garde-corps.
+    fn balcony(&self, front: &Front, stairs: &Block, y: i32, site: &mut Site) {
+        let inward = NAMES[(front.out + 2) % 4];
+        let n = front.cells.len() as i32;
+        let at = |u: i32| {
+            let fits = y > self.ground(front, u) + 3 && y + 2 <= self.eave(front, u);
+            fits.then(|| step(front.cells[u as usize], STEPS[front.out], 1))
+        };
+        let folds = (1..n).filter(|&u| self.row(front, u) != self.row(front, u - 1)).count() as i32;
+        let slab = format!("{}[facing={inward},half=top,shape=straight,waterlogged=false]", stairs.state);
+        if 3 * folds < n {
+            for i in (0..n).filter_map(|u| self.town.free(at(u)?)) {
+                site.put(y - 1, i, &slab);
+                self.rail(site, front, i, y);
+            }
+            return;
+        }
+        // En biais, les blocs ne se touchent que par les coins : on ajoute l'angle pour que la barrière se tienne.
+        let mut path: Vec<usize> = Vec::new();
+        for u in 0..n {
+            let Some(c) = at(u) else { continue };
+            if let Some(before) = (u > 0).then(|| at(u - 1)).flatten().filter(|b| b[0] != c[0] && b[1] != c[1]) {
+                path.extend([[before[0], c[1]], [c[0], before[1]]].into_iter().find_map(|c| self.town.free(c)));
+            }
+            path.extend(self.town.free(c));
+        }
+        for &i in &path {
+            let on = self.town.sides(i).map(|j| j.is_some_and(|j| path.contains(&j)));
+            site.put(y - 1, i, &slab);
+            site.put(y, i, &joined("minecraft:dark_oak_fence", on, "true", "false", ""));
+        }
+    }
+
+    fn rail(&self, site: &mut Site, front: &Front, i: usize, y: i32) {
+        let inward = NAMES[(front.out + 2) % 4];
+        let gate = format!("minecraft:dark_oak_fence_gate[facing={inward},in_wall=false,open=false,powered=false]");
+        site.put(y, i, &gate);
     }
 
     /// La place est-elle libre : au-dessus du sol, sous le toit, avec du vide derrière ?
@@ -1136,9 +1197,11 @@ impl Around<'_> {
         below: i32,
         pillar: &Block,
         site: &mut Site,
-    ) {
+    ) -> Vec<i32> {
+        let mut lowest = Vec::new();
         let n = front.cells.len() as i32;
-        let pitch = look.pitch.max(if look.shutters.is_some() || look.wide >= 1.6 { 3 } else { 2 });
+        // D'un immeuble à l'autre, les travées sont tous les trois ou quatre mètres.
+        let pitch = look.pitch.clamp(if look.shutters.is_some() || look.wide >= 1.6 { 3 } else { 2 }, 4);
         let bays = ((n - 2) / pitch).max(1);
         let start = (n - (bays - 1) * pitch) as f64 / 2.;
         for k in 0..storeys {
@@ -1149,8 +1212,18 @@ impl Around<'_> {
             if to + 1 >= below {
                 break;
             }
+            lowest.push(from);
             for bay in 0..bays {
-                let x = start + (bay * pitch) as f64;
+                // Sur un axe entre deux blocs, la fenêtre est encadrée de part et d'autre.
+                let mut x = start + (bay * pitch) as f64;
+                if pitch >= 3 {
+                    // Un mur en biais avance par marches : on se décale d'un bloc pour rester sur un bout droit.
+                    let flat = |x: &f64| {
+                        let u = *x as i32 - 1;
+                        u >= 0 && u + 1 < n && self.row(front, u) == self.row(front, u + 1)
+                    };
+                    x = [0., 1., -1.].map(|d| x.floor() + d).into_iter().find(flat).unwrap_or(x);
+                }
                 if let Some(kind) = door.filter(|_| k == 0 && bay == bays / 2) {
                     let u = (x.floor() as i32).clamp(0, n - 1);
                     self.door(site, front, u, kind, self.ground(front, u));
@@ -1161,6 +1234,7 @@ impl Around<'_> {
                 self.window(site, front, &Window { u, from, to, make, shutters }, pillar);
             }
         }
+        lowest
     }
 
     fn cornice(&self, front: &Front, stairs: &Block, site: &mut Site) {
@@ -1348,6 +1422,14 @@ impl Around<'_> {
                             site.put(y, deep, "minecraft:gray_stained_glass");
                         }
                     }
+                }
+            }
+        }
+        // Une fenêtre qui descend jusqu'au plancher a son garde-corps.
+        if to - from >= 2 && (u..u + w).all(|v| from > self.ground(front, v) + 3) {
+            for v in u..u + w {
+                if let Some(i) = town.free(step(front.cells[v as usize], out, 1)) {
+                    self.rail(site, front, i, from);
                 }
             }
         }

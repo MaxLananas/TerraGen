@@ -1,4 +1,5 @@
 pub mod app;
+pub mod bays;
 pub mod build;
 pub mod ground;
 pub mod house;
