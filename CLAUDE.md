@@ -77,7 +77,7 @@ Zones de référence :
 - Commentaires, interface et messages en français ; README en anglais.
 - Commentaires courts, qui disent pourquoi.
 - Ne pas versionner `out/`, `cache/`, `arbres/`, ni aucune texture de Minecraft.
-- Commits sans ligne de co-auteur ni mention d'outil.
+- Commits sans ligne de co-auteur ni mention d'outil. Et pour chaque commit toujours ajouter dans les commit MaxLananas.
 
 ## Publier une version
 
