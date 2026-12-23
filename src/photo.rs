@@ -465,15 +465,19 @@ impl Album {
             pass(3);
             Ok(Shot { file, at, eye, yaw: yaw.to_radians(), error })
         };
-        let (next, done, lost) = (AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0));
+        // Une file par serveur : le plus lent ne retient pas les photos des autres.
+        let mut queues: BTreeMap<&str, (AtomicUsize, Vec<usize>)> = BTreeMap::new();
+        for (k, (_, f)) in list.iter().enumerate() {
+            queues.entry(net::host_of(f["assets"]["sd"]["href"].as_str().unwrap_or(""))).or_default().1.push(k);
+        }
+        let (done, lost) = (AtomicUsize::new(0), AtomicUsize::new(0));
         let mut shots: Vec<(usize, std::result::Result<Shot, &str>)> = std::thread::scope(|s| {
-            let work = || {
+            let work = |(next, queue): &(AtomicUsize, Vec<usize>)| {
                 let mut out = Vec::new();
                 loop {
                     job::check();
-                    let k = next.fetch_add(1, Ordering::Relaxed);
-                    let Some((_, f)) = list.get(k) else { break };
-                    let shot = load(f);
+                    let Some(&k) = queue.get(next.fetch_add(1, Ordering::Relaxed)) else { break };
+                    let shot = load(list[k].1);
                     lost.fetch_add(shot.as_ref().is_err_and(|e| *e == LOST) as usize, Ordering::Relaxed);
                     out.push((k, shot));
                     let k = done.fetch_add(1, Ordering::Relaxed) + 1;
@@ -482,7 +486,9 @@ impl Album {
                 out
             };
             // Surtout de l'attente : au moins de quoi occuper toutes les places que le serveur accorde.
-            let all: Vec<_> = (0..par::threads().max(8)).map(|_| par::spawn(s, work)).collect();
+            let workers = |q| (0..par::threads().max(8)).map(move |_| q);
+            let work = &work;
+            let all: Vec<_> = queues.values().flat_map(workers).map(|q| par::spawn(s, move || work(q))).collect();
             all.into_iter().flat_map(par::join).collect()
         });
         shots.sort_by_key(|s| s.0);

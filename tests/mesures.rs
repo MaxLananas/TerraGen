@@ -6,10 +6,12 @@
 use sha1::{Digest, Sha1};
 use std::io::Write as _;
 use std::sync::Mutex;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use terragen::build::{self, Scene};
 use terragen::trees::Decor;
-use terragen::{minecraft, palette, schem, trace};
+use terragen::job::{self, Outcome, Token};
+use terragen::{app, minecraft, palette, schem, trace};
+use mc_exporter::registry::Registry;
 
 const ZONES: [(&str, [[f64; 2]; 4]); 2] = [
     ("Montmartre", [[2.3385, 48.8862], [2.3405, 48.8862], [2.3405, 48.8874], [2.3385, 48.8874]]),
@@ -57,6 +59,35 @@ fn prints(s: &Scene) -> [String; 3] {
     [short(&columns.collect::<Vec<_>>().join("\n")), decor(&s.trees), decor(&s.houses)]
 }
 
+/// Annule à divers moments, cache chaud : délai d'arrêt, et ni résultat ni fichier temporaire laissés derrière.
+fn cancels(zone: &[[f64; 2]], reg: &Registry) -> String {
+    let path = std::env::temp_dir().join("terragen-annule/zone.schem");
+    let tries = [50, 200, 500, 1000, 1500, 2000, 3000].map(|after| {
+        let _ = std::fs::remove_file(&path);
+        let (token, asked) = (Token::default(), Mutex::new(None));
+        let (outcome, end) = std::thread::scope(|s| {
+            s.spawn(|| {
+                std::thread::sleep(Duration::from_millis(after));
+                *asked.lock().unwrap() = Some(Instant::now());
+                token.cancel();
+            });
+            let run = || app::generate(zone, 0, Some(reg), &path, true, &|_, _| {});
+            (job::run(token.clone(), run), Instant::now())
+        });
+        let delay = end.saturating_duration_since(asked.lock().unwrap().unwrap()).as_millis();
+        let left = std::fs::read_dir(path.parent().unwrap()).map_or(0, |d| d.count());
+        match outcome {
+            Outcome::Completed(_) => format!("à {after} ms : déjà terminé, {left} fichier"),
+            Outcome::Cancelled => {
+                assert_eq!(left, 0);
+                format!("à {after} ms : arrêté en {delay} ms, {left} fichier")
+            }
+            Outcome::Failed(e) => panic!("{e}"),
+        }
+    });
+    tries.join("\n")
+}
+
 #[test]
 #[cfg_attr(not(target_os = "linux"), ignore)]
 fn zones_de_reference() {
@@ -74,6 +105,9 @@ fn zones_de_reference() {
             let _ = std::fs::write("/proc/self/clear_refs", "5");
             let steps: Mutex<Vec<(String, Instant)>> = Mutex::default();
             let report = |step: &str, _: &str| {
+                if step == terragen::progress::PHOTOS {
+                    return;
+                }
                 let mut steps = steps.lock().unwrap();
                 if steps.last().is_none_or(|s| s.0 != step) {
                     steps.push((step.to_string(), Instant::now()));
@@ -127,6 +161,7 @@ fn zones_de_reference() {
                 .collect();
             tell(&format!("{name}, {state}\n{}", lines.join("\n")));
             if settled {
+                tell(&format!("{name}, annulations\n{}", cancels(&zone, &reg)));
                 break;
             }
         }

@@ -60,10 +60,14 @@ struct Host {
     slowed: Option<Instant>,
     refusals: u32,
     good: usize,
+    /// Demandes acceptées depuis la dernière pause, et son début.
+    passed: usize,
+    since: Instant,
 }
 
 static HOSTS: LazyLock<Mutex<HashMap<String, Host>>> = LazyLock::new(Mutex::default);
 static FREED: Condvar = Condvar::new();
+static QUOTA: AtomicU64 = AtomicU64::new(0);
 
 impl Host {
     fn new(most: usize) -> Host {
@@ -76,12 +80,15 @@ impl Host {
             slowed: None,
             refusals: 0,
             good: 0,
+            passed: 0,
+            since: Instant::now(),
         }
     }
 
     fn accept(&mut self) {
         self.refusals = 0;
         self.good += 1;
+        self.passed += 1;
         self.gap = if self.gap < Duration::from_millis(20) { Duration::ZERO } else { self.gap.mul_f64(0.95) };
         if self.good >= 4 * self.limit {
             self.good = 0;
@@ -94,6 +101,14 @@ impl Host {
         self.good = 0;
         if self.slowed.is_none_or(|t| sent > t) {
             self.slowed = Some(now);
+            trace::record(
+                &format!("quota {:03} : {} acceptées en {:.1} s", QUOTA.fetch_add(1, Ordering::Relaxed), self.passed, (now - self.since).as_secs_f64()),
+                0.,
+                0,
+                false,
+            );
+            self.passed = 0;
+            self.since = now;
             self.refusals += 1;
             self.limit = self.limit.div_ceil(2);
             self.gap = (self.gap * 2).clamp(Duration::from_millis(100), Duration::from_secs(2));
@@ -233,7 +248,7 @@ impl Kind {
     }
 }
 
-fn host_of(url: &str) -> &str {
+pub fn host_of(url: &str) -> &str {
     url.split("://").nth(1).unwrap_or(url).split(['/', '?']).next().unwrap_or("")
 }
 
