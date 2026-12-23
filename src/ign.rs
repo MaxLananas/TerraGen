@@ -92,7 +92,9 @@ pub fn openstreetmap(query: &str) -> Result<Value> {
         let start = Instant::now();
         let (turns, silence) = turns(&FAILED.lock().unwrap_or_else(PoisonError::into_inner), start);
         let (mut asked, mut answered, mut next) = (0, 0, start);
-        while answered < turns.len() && start.elapsed() < Duration::from_secs(70) {
+        // Vingt-cinq secondes par serveur : au-delà, plus personne ne répondra.
+        let patience = silence * turns.len() as u32 + Duration::from_secs(25);
+        while answered < turns.len() && start.elapsed() < patience {
             job::check();
             // Un refus fait passer tout de suite au serveur suivant.
             if asked < turns.len() && (Instant::now() >= next || asked == answered) {
@@ -108,6 +110,7 @@ pub fn openstreetmap(query: &str) -> Result<Value> {
             }
             note(k, Some(Instant::now()));
         }
+        turns.iter().for_each(|&k| note(k, Some(Instant::now())));
         Err("aucun serveur OpenStreetMap ne répond".into())
     })?;
     valid(&data).ok_or_else(|| "réponse OpenStreetMap illisible".into())

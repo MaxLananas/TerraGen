@@ -910,7 +910,8 @@ pub fn paint(site: &Site, catalog: &Catalog, report: Report) -> Result<Paint> {
     let sun = |samples: &[bool]| field.sun(site.ground, &top, &lights, samples);
     // À la campagne, trop peu de sol dur pour lire les ombres : l'herbe les montre aussi.
     let open = || par::map(n, &|i| clear[i] && !matches!(kind[i].0, Role::Water | Role::Swimming | Role::Built));
-    let found = if tall { sun(&samples).or_else(|| sun(&open())) } else { None };
+    let search = || sun(&samples).or_else(|| sun(&open()));
+    let found = if tall { crate::trace::time("sol : soleil", search) } else { None };
     let mut shade = found.unwrap_or_else(|| {
         if tall {
             warnings.push(

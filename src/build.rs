@@ -432,6 +432,8 @@ pub fn build(zone: &[[f64; 2]], y_offset: i32, catalog: Option<&Catalog>, report
                 top: plans[owner[i] as usize].0.gutter.floor() as i32 + y_offset,
             });
             let pool = paint.water.cells.get(i).copied().flatten();
+            // Ni mur, ni eau : la place d'une rambarde ou d'une dalle.
+            let free = wall.is_none() && pool.is_none();
             let floor = paint.level.get(i).copied().unwrap_or(ground[i].floor() as i32);
             (active[i] || owner[i] != NONE).then(|| Column {
                 ground: floor + y_offset,
@@ -439,8 +441,8 @@ pub fn build(zone: &[[f64; 2]], y_offset: i32, catalog: Option<&Catalog>, report
                 surface: paint.cells[i],
                 low: paint.low.get(i).copied().unwrap_or(floor) + y_offset,
                 retaining: paint.wall.get(i).copied().unwrap_or(false),
-                rail: paint.rail.get(i).copied().unwrap_or(false) && wall.is_none(),
-                slab: paint.slab.get(i).copied().flatten().filter(|_| wall.is_none()),
+                rail: paint.rail.get(i).copied().unwrap_or(false) && free,
+                slab: paint.slab.get(i).copied().flatten().filter(|_| free),
                 wall,
             })
         })

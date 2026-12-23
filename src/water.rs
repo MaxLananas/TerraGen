@@ -220,9 +220,11 @@ pub fn find(site: &Site, field: &Field, hints: &[Hint], scale: f64, report: Repo
     });
     report("Calcul de l'eau", "contours");
     // Les eaux souterraines ou à sec une partie de l'année ne comptent que si CoSIA y voit de l'eau.
+    // Un glacier est fait de neige, pas d'eau.
     let open = |f: &&Footprint| {
         f.props["position_par_rapport_au_sol"].as_str().is_none_or(|p| p == "0")
             && f.props["persistance"].as_str().is_none_or(|p| p == "Permanent")
+            && !f.props["nature"].as_str().is_some_and(|k| k.starts_with("Glacier"))
     };
     let n = hints.len();
     let (w, wide) = (field.w, field.w + 2 * PAD as usize);

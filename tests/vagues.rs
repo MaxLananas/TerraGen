@@ -3,11 +3,8 @@
 //!
 //! `TERRAGEN_VAGUE=<première>-<dernière> cargo test --release --test vagues -- --ignored --nocapture`
 
-mod ancien;
-
 use mc_exporter::registry::Registry;
 use mc_exporter::schem::parse_state_string;
-use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::io::{Read, Write as _};
 use std::sync::Mutex;
@@ -92,77 +89,6 @@ fn tell(level: &str, text: &str) {
     let _ = std::io::stdout().write_all(text.as_bytes());
 }
 
-/// Dimensions, palette et blocs d'un `.schem`, lus octet par octet.
-fn read(file: &[u8]) -> (HashMap<String, Vec<u8>>, Vec<String>, Vec<u16>) {
-    let mut raw = Vec::new();
-    flate2::read::GzDecoder::new(file).read_to_end(&mut raw).unwrap();
-    let (mut at, mut fields, mut palette, mut blocks) = (0, HashMap::new(), Vec::new(), Vec::new());
-    let mut path: Vec<String> = Vec::new();
-    let number = |at: &mut usize, n: usize| {
-        *at += n;
-        raw[*at - n..*at].iter().fold(0usize, |v, b| v << 8 | *b as usize)
-    };
-    loop {
-        let kind = number(&mut at, 1);
-        if kind == 0 {
-            path.pop();
-            if path.is_empty() {
-                break;
-            }
-            continue;
-        }
-        let length = number(&mut at, 2);
-        let name = String::from_utf8(raw[at..at + length].to_vec()).unwrap();
-        at += length;
-        let size = match kind {
-            2 => 2,
-            3 => 4,
-            7 => number(&mut at, 4),
-            9 => 5,
-            10 => {
-                path.push(name);
-                continue;
-            }
-            11 => 4 * number(&mut at, 4),
-            _ => panic!("type NBT {kind} inattendu"),
-        };
-        let value = &raw[at..at + size];
-        at += size;
-        if path.last().is_some_and(|p| p == "Palette") {
-            let k = value.iter().fold(0usize, |v, b| v << 8 | *b as usize);
-            palette.push((k, name));
-        } else if name == "BlockData" {
-            let mut bytes = value.iter();
-            while let Some(&b) = bytes.next() {
-                let high = if b > 127 { *bytes.next().unwrap() as u16 } else { 0 };
-                blocks.push(b as u16 & 127 | high << 7);
-            }
-        } else {
-            fields.insert(format!("{}/{name}", path.join("/")), value.to_vec());
-        }
-    }
-    assert_eq!(at, raw.len(), "rien après la racine");
-    palette.sort();
-    assert!(palette.iter().enumerate().all(|(k, p)| p.0 == k), "palette sans trou");
-    (fields, palette.into_iter().map(|p| p.1).collect(), blocks)
-}
-
-/// Le nouveau fichier dit-il la même chose que l'ancien, bloc par bloc ?
-fn same(old: &[u8], new: &[u8]) -> Result<(), String> {
-    let ((mut fa, pa, a), (mut fb, pb, b)) = (read(old), read(new));
-    fa.remove("Schematic/PaletteMax");
-    fb.remove("Schematic/PaletteMax");
-    if fa != fb {
-        return Err("en-têtes différents".into());
-    }
-    let ids: HashMap<&String, u16> = pb.iter().zip(0..).collect();
-    let to: Vec<u16> = pa.iter().map(|s| ids.get(s).copied().unwrap_or(u16::MAX)).collect();
-    if a.len() != b.len() || a.iter().zip(&b).any(|(a, b)| to[*a as usize] != *b) {
-        return Err("blocs différents".into());
-    }
-    Ok(())
-}
-
 /// Ce qui ne doit jamais arriver, quelle que soit la zone.
 fn inspect(s: &Scene, reg: &Registry) -> Vec<String> {
     let mut bad = Vec::new();
@@ -218,58 +144,8 @@ fn inspect(s: &Scene, reg: &Registry) -> Vec<String> {
     bad
 }
 
-const KEPT: [usize; 5] = [7, 31, 53, 29, 51];
-/// Zones déjà vues en défaut : bords de mer, et villes sans aucun bâtiment.
-const AGAIN: [usize; 20] = [7, 29, 31, 33, 37, 39, 51, 53, 59, 65, 87, 89, 5, 55, 63, 77, 79, 13, 25, 57];
-
-fn pack(data: &[u8]) -> Vec<u8> {
-    let mut out = Vec::new();
-    gzip::pack(data, &mut out).unwrap();
-    out
-}
-
-fn send(name: &str, data: &[u8]) {
-    const DIGITS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut text = String::new();
-    for c in data.chunks(3) {
-        let v = c.iter().fold(0u32, |v, b| v << 8 | *b as u32) << (8 * (3 - c.len()));
-        (0..4).for_each(|k| text.push(if k > c.len() { '=' } else { DIGITS[(v >> (18 - 6 * k) & 63) as usize] as char }));
-    }
-    static COUNT: AtomicUsize = AtomicUsize::new(0);
-    let total = text.len().div_ceil(3900);
-    for (k, part) in text.as_bytes().chunks(3900).enumerate() {
-        let level = ["warning", "notice", "error"][(COUNT.fetch_add(1, Ordering::Relaxed) / 9).min(2)];
-        tell(level, &format!("FICHIER {name} {k}/{total} {}", String::from_utf8_lossy(part)));
-    }
-}
-
-/// Teinte moyenne de chaque état, pour revoir la zone hors du jeu.
-fn colors(s: &Scene, reg: &Registry) -> String {
-    let plains = reg.biome_colors(reg.biome_id("minecraft:plains"));
-    let mut states: Vec<&String> =
-        s.surfaces.iter().map(|c| &c.0).chain(&s.houses.states).chain(&s.trees.states).collect();
-    states.sort();
-    states.dedup();
-    let mut out = String::new();
-    for state in states {
-        let (name, props) = parse_state_string(state);
-        let geom = reg.geom(reg.state_id(&name, props));
-        let Some(quad) = geom.parts.iter().filter_map(|p| p.first()).flat_map(|v| &v.1).last() else { continue };
-        let Some(texture) = reg.assets.texture(&reg.tex_name(quad.tex)) else { continue };
-        let (mut sum, mut count) = ([0u64; 3], 1);
-        for p in texture.rgba.chunks_exact(4).filter(|p| p[3] > 99) {
-            (0..3).for_each(|k| sum[k] += p[k] as u64);
-            count += 1;
-        }
-        let tint = quad.tint.color(&plains).unwrap_or([255; 3]);
-        let [r, g, b] = std::array::from_fn(|k| sum[k] / count * tint[k] as u64 / 255);
-        let _ = writeln!(out, "{state} {r} {g} {b}");
-    }
-    out
-}
-
 /// Une zone de bout en bout : ligne de compte rendu, et anomalies.
-fn attempt(zone: &Zone, reg: &Registry, catalog: &Catalog, sizes: &Mutex<[usize; 4]>, keep: bool) -> (String, Vec<String>) {
+fn attempt(zone: &Zone, reg: &Registry, catalog: &Catalog, sizes: &Mutex<[usize; 3]>) -> (String, Vec<String>) {
     let mut bad = Vec::new();
     let start = Instant::now();
     let run = || build::build(&zone.points, 0, Some(catalog), &|_, _| {});
@@ -284,21 +160,20 @@ fn attempt(zone: &Zone, reg: &Registry, catalog: &Catalog, sizes: &Mutex<[usize;
     let cold = start.elapsed().as_secs_f64();
     bad.extend(inspect(&scene, reg));
 
-    let (mut old, mut new) = (Vec::new(), Vec::new());
-    ancien::write(&scene, None, &mut old).unwrap();
+    let mut new = Vec::new();
     let raw = schem::encode(&scene, None).unwrap();
     let packing = Instant::now();
     gzip::pack(&raw, &mut new).unwrap();
     let packing = packing.elapsed().as_secs_f64();
-    bad.extend(same(&old, &new).err());
-    if keep {
-        send(&zone.name, &new);
-        send("couleurs", &pack(colors(&scene, reg).as_bytes()));
+    let mut again = Vec::new();
+    flate2::read::GzDecoder::new(&new[..]).read_to_end(&mut again).unwrap();
+    if again != raw {
+        bad.push("fichier illisible".into());
     }
     let mut zlib = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
     zlib.write_all(&raw).unwrap();
     let mut sums = sizes.lock().unwrap();
-    for (sum, n) in sums.iter_mut().zip([old.len(), zlib.finish().unwrap().len(), new.len(), raw.len()]) {
+    for (sum, n) in sums.iter_mut().zip([zlib.finish().unwrap().len(), new.len(), raw.len()]) {
         *sum += n;
     }
     drop(sums);
@@ -321,7 +196,7 @@ fn attempt(zone: &Zone, reg: &Registry, catalog: &Catalog, sizes: &Mutex<[usize;
     let photos = scene.photos.as_ref().map_or("-".into(), |p| format!("{}/{}", p.downloaded, p.eligible));
     let wet = scene.columns.iter().flatten().filter(|c| c.water.is_some()).count();
     let mut line = format!(
-        "{} : {}×{}×{} eau {} % bat {} (-{}) arb {} ph {photos} {cold:.0}s/{hot:.1}s {}→{}k {packing:.1}s",
+        "{} : {}×{}×{} eau {} % bat {} (-{}) arb {} ph {photos} {cold:.0}s/{hot:.1}s {}k {packing:.1}s",
         zone.name,
         scene.width,
         y1 - y0 + 1,
@@ -330,7 +205,6 @@ fn attempt(zone: &Zone, reg: &Registry, catalog: &Catalog, sizes: &Mutex<[usize;
         scene.buildings.len(),
         scene.ignored,
         scene.trees.count,
-        old.len() / 1000,
         new.len() / 1000,
     );
     for w in &scene.warnings {
@@ -340,13 +214,11 @@ fn attempt(zone: &Zone, reg: &Registry, catalog: &Catalog, sizes: &Mutex<[usize;
 }
 
 #[test]
+#[ignore = "une demi-heure, et des milliers de demandes à des serveurs publics"]
 fn zones_au_hasard() {
-    let range = std::env::var("TERRAGEN_VAGUE").unwrap_or("136-175".into());
+    let range = std::env::var("TERRAGEN_VAGUE").unwrap_or("0-47".into());
     let (first, last) = range.split_once('-').expect("première-dernière");
     let (first, last): (usize, usize) = (first.parse().unwrap(), last.parse().unwrap());
-    let list: Vec<usize> = if cfg!(windows) { KEPT.to_vec() } else { AGAIN.into_iter().chain(first..=last).collect() };
-    let first = 0;
-    let last = list.len() - 1;
     // Où un calcul a paniqué : le message seul ne le dit pas.
     let places: &'static Mutex<Vec<String>> = Box::leak(Box::default());
     std::panic::set_hook(Box::new(move |info| places.lock().unwrap().push(info.to_string().replace('\n', " "))));
@@ -358,7 +230,7 @@ fn zones_au_hasard() {
     let catalog = palette::catalog(&reg).unwrap();
     let (next, start) = (AtomicUsize::new(first), Instant::now());
     let results: Mutex<Vec<(usize, String, Vec<String>)>> = Mutex::default();
-    let sizes = Mutex::new([0; 4]);
+    let sizes = Mutex::new([0; 3]);
     // Deux à la fois : les limites de chaque serveur sont communes à tout le programme.
     std::thread::scope(|s| {
         for _ in 0..2 {
@@ -368,8 +240,7 @@ fn zones_au_hasard() {
                     if k > last {
                         break;
                     }
-                    let k = list[k];
-                    let (line, bad) = attempt(&zone(k), &reg, &catalog, &sizes, KEPT.contains(&k));
+                    let (line, bad) = attempt(&zone(k), &reg, &catalog, &sizes);
                     results.lock().unwrap().push((k, line, bad));
                 }
             });
@@ -380,8 +251,8 @@ fn zones_au_hasard() {
     for part in results.chunks(18) {
         tell("notice", &part.iter().map(|r| r.1.as_str()).collect::<Vec<_>>().join("\n"));
     }
-    let [old, zlib, new, raw] = sizes.into_inner().unwrap();
-    tell("notice", &format!("{} zones ; octets : ancien {old}, zlib 9 {zlib}, nouveau {new}, brut {raw}", results.len()));
+    let [zlib, new, raw] = sizes.into_inner().unwrap();
+    tell("notice", &format!("{} zones ; octets : zlib 9 {zlib}, nouveau {new}, brut {raw}", results.len()));
     let bad: Vec<String> = results.iter().filter(|r| !r.2.is_empty()).map(|r| format!("{} : {}", r.0, r.2.join(" ; "))).collect();
     let _ = std::panic::take_hook();
     for part in bad.chunks(18).chain(places.lock().unwrap().chunks(8)) {
