@@ -39,10 +39,10 @@ You need an internet connection, and the block textures of Minecraft Java. Terra
 5. In game, after `//schem load`:
 
 ```
-//paste -o -m !structure_void
+//paste -o -a
 ```
 
-`-o` pastes at the original coordinates. If your map has a height offset, set **Décalage Y** first.
+`-o` pastes at the original coordinates, `-a` skips air so that everything around your area stays untouched. If your map has a height offset, set **Décalage Y** first.
 
 > **Minecraft version:** the schematic uses the blocks of the game version found on your computer. Use the same version on your map.
 

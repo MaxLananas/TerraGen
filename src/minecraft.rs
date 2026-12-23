@@ -52,7 +52,6 @@ pub fn mesh(reg: &Registry, path: &Path, report: Report) -> Result<Arc<PreviewMe
     let s = schem::load(path, reg)?;
     let sel = Selection { x0: 0, y0: 0, z0: 0, x1: s.size[0] - 1, y1: s.size[1] - 1, z1: s.size[2] - 1 };
     let opts = ExportOptions {
-        excluded: vec!["minecraft:structure_void".into()],
         clouds: false,
         render_entities: false,
         download_skins: false,

@@ -370,8 +370,9 @@ impl App {
         }
         ui.add_space(6.);
         ui.label("Dans WorldEdit, après //schem load :");
-        let command = "//paste -o -m !structure_void";
-        if ui.button(RichText::new(command).monospace()).on_hover_text("Cliquer pour copier").clicked() {
+        let command = "//paste -o -a";
+        let hint = "Cliquer pour copier. -o : aux coordonnées BTE ; -a : sans l'air, pour ne rien effacer autour de la zone.";
+        if ui.button(RichText::new(command).monospace()).on_hover_text(hint).clicked() {
             ctx.copy_text(command.into());
         }
 

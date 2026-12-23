@@ -44,7 +44,11 @@ pub const RGB: [[u8; 3]; 16] = [
     [21, 21, 26],
     [63, 68, 72],
 ];
-const BLOCKS: [&str; 5] = ["structure_void", "air", "stone", "dirt", "water[level=0]"];
+const BLOCKS: [&str; 4] = ["air", "stone", "dirt", "water[level=0]"];
+const AIR: u16 = 0;
+const STONE: u16 = 1;
+const DIRT: u16 = 2;
+const WATER: u16 = 3;
 
 /// `joints` : nord, est, sud, ouest.
 fn rail_state(joints: u8) -> String {
@@ -165,7 +169,7 @@ pub fn write(scene: &Scene, version: Option<i32>, out: impl Write) -> Result<()>
     for y in y0..=y1 {
         for (i, (block, column)) in layer.iter_mut().zip(&scene.columns).enumerate() {
             *block = match column {
-                None => 0,
+                None => AIR,
                 Some(c) if c.retaining && y >= c.low && y <= c.ground => {
                     surfaces[scene.masonry[tone(y, c.low + 1, c.ground, scene.masonry.len())] as usize]
                 }
@@ -173,13 +177,13 @@ pub fn write(scene: &Scene, version: Option<i32>, out: impl Write) -> Result<()>
                 Some(c) if y > c.low && y < c.ground => surfaces[c.surface as usize],
                 Some(c) if c.rail && y == c.ground + 1 => rails as u16 + joints[i] as u16,
                 Some(Column { slab: Some(slab), ground, .. }) if y == ground + 1 => surfaces[*slab as usize],
-                Some(c) if y < c.ground - 3 => 2,
-                Some(c) if y < c.ground => 3,
+                Some(c) if y < c.ground - 3 => STONE,
+                Some(c) if y < c.ground => DIRT,
                 Some(c) if y == c.ground => surfaces[c.surface as usize],
                 Some(c) => match (c.wall, c.water) {
                     (Some(w), _) if y <= w.top => wool as u16 + w.color as u16,
-                    (_, Some(top)) if y <= top => 4,
-                    _ => 1,
+                    (_, Some(top)) if y <= top => WATER,
+                    _ => AIR,
                 },
             };
         }
@@ -210,13 +214,151 @@ pub fn write(scene: &Scene, version: Option<i32>, out: impl Write) -> Result<()>
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use crate::trees::Decor;
+    use std::collections::HashMap;
+    use std::io::Read;
+
     #[test]
     fn walls_are_dark_light_dark() {
-        let wall = |h: i32| (1..=h).map(|y| super::tone(y, 1, h, 5)).collect::<Vec<_>>();
+        let wall = |h: i32| (1..=h).map(|y| tone(y, 1, h, 5)).collect::<Vec<_>>();
         assert_eq!(wall(1), [0]);
         assert_eq!(wall(3), [0, 1, 0]);
         assert_eq!(wall(4), [0, 1, 1, 0]);
         assert_eq!(wall(5), [0, 1, 2, 1, 0]);
         assert_eq!(wall(12), [0, 1, 2, 3, 4, 4, 4, 4, 3, 2, 1, 0]);
+    }
+
+    /// Lecteur NBT minimal : ce que WorldEdit lira, `chemin/du/champ` → octets bruts de la valeur.
+    struct Reader<'a> {
+        data: &'a [u8],
+        found: HashMap<String, Vec<u8>>,
+    }
+
+    impl Reader<'_> {
+        fn take(&mut self, n: usize) -> Vec<u8> {
+            let (head, rest) = self.data.split_at(n);
+            self.data = rest;
+            head.to_vec()
+        }
+
+        fn number(&mut self, n: usize) -> usize {
+            self.take(n).iter().fold(0, |v, b| v << 8 | *b as usize)
+        }
+
+        fn compound(&mut self, path: &str) {
+            loop {
+                let kind = self.number(1);
+                if kind == 0 {
+                    return;
+                }
+                let length = self.number(2);
+                let name = String::from_utf8(self.take(length)).unwrap();
+                let path = format!("{path}/{name}");
+                let value = match kind {
+                    2 => self.take(2),
+                    3 => self.take(4),
+                    7 => {
+                        let n = self.number(4);
+                        self.take(n)
+                    }
+                    8 => {
+                        let n = self.number(2);
+                        self.take(n)
+                    }
+                    9 => {
+                        assert_eq!(self.take(5), [10, 0, 0, 0, 0], "seule une liste vide est attendue");
+                        vec![]
+                    }
+                    10 => {
+                        self.compound(&path);
+                        continue;
+                    }
+                    11 => {
+                        let n = self.number(4);
+                        self.take(4 * n)
+                    }
+                    k => panic!("type NBT inattendu : {k}"),
+                };
+                assert!(self.found.insert(path.clone(), value).is_none(), "champ en double : {path}");
+            }
+        }
+    }
+
+    fn numbers(v: &[u8]) -> Vec<i32> {
+        v.chunks_exact(4).map(|c| i32::from_be_bytes(c.try_into().unwrap())).collect()
+    }
+
+    #[test]
+    fn le_fichier_se_colle_aux_bonnes_coordonnees() {
+        let flat = Column {
+            ground: 70,
+            surface: 0,
+            water: None,
+            wall: None,
+            low: 70,
+            retaining: false,
+            rail: false,
+            slab: None,
+        };
+        let columns = vec![Some(flat), None, Some(Column { ground: 66, water: Some(69), ..flat }), Some(flat)];
+        // Un arbre bien plus haut que le sol : `y_range` doit le couvrir.
+        let trees = Decor { states: vec!["minecraft:oak_leaves".into()], blocks: vec![(130, 3, 0)], count: 1 };
+        let scene = Scene {
+            x0: -7_812_345,
+            z0: -5_432_100,
+            width: 2,
+            length: 2,
+            columns,
+            buildings: vec![],
+            ignored: 0,
+            surfaces: vec![("minecraft:moss_block".into(), [50., 0., 0.])],
+            masonry: vec![0],
+            houses: Decor::default(),
+            trees,
+            warnings: vec![],
+        };
+        let mut file = Vec::new();
+        write(&scene, Some(4325), &mut file).unwrap();
+        let mut raw = Vec::new();
+        flate2::read::GzDecoder::new(&file[..]).read_to_end(&mut raw).unwrap();
+        let mut nbt = Reader { data: &raw, found: HashMap::new() };
+        // Racine : un compound nommé « Schematic », et rien après.
+        assert_eq!((nbt.number(1), nbt.number(2), nbt.take(9)), (10, 9, b"Schematic".to_vec()));
+        nbt.compound("");
+        assert!(nbt.data.is_empty());
+        let get = |name: &str| &nbt.found[&format!("/{name}")];
+
+        // WorldEdit : coin minimum = Offset, origine de `//paste -o` = Offset - WEOffset.
+        let (y0, y1) = scene.y_range();
+        assert_eq!(numbers(get("Offset")), [scene.x0, y0, scene.z0]);
+        for axis in ["X", "Y", "Z"] {
+            assert_eq!(numbers(get(&format!("Metadata/WEOffset{axis}"))), [0]);
+        }
+        assert_eq!((numbers(get("Version")), numbers(get("DataVersion"))), (vec![2], vec![4325]));
+        let height = (y1 - y0 + 1) as usize;
+        assert!(y1 >= 130 && y0 <= 61);
+        for (name, size) in [("Width", 2), ("Height", height), ("Length", 2)] {
+            assert_eq!(get(name)[..], (size as u16).to_be_bytes());
+        }
+
+        // Palette : indices tous différents, sans trou, et aussi nombreux qu'annoncé.
+        let palette: HashMap<i32, &str> = nbt
+            .found
+            .iter()
+            .filter_map(|(k, v)| k.strip_prefix("/Palette/").map(|state| (numbers(v)[0], state)))
+            .collect();
+        assert_eq!(numbers(get("PaletteMax")), [palette.len() as i32]);
+        assert!((0..palette.len() as i32).all(|i| palette.contains_key(&i)));
+        assert!(!palette.values().any(|s| s.contains("structure_void")));
+
+        // Moins de 128 états : un octet par bloc, rangés par y, puis z, puis x.
+        let blocks = get("BlockData");
+        assert_eq!(blocks.len(), 4 * height);
+        let at = |i: usize, y: i32| palette[&(blocks[(y - y0) as usize * 4 + i] as i32)];
+        assert!((y0..=y1).all(|y| at(1, y) == "minecraft:air"), "hors sélection : que de l'air");
+        assert_eq!([69, 70, 71].map(|y| at(0, y)), ["minecraft:dirt", "minecraft:moss_block", "minecraft:air"]);
+        assert_eq!([66, 69, 70].map(|y| at(2, y)), ["minecraft:moss_block", "minecraft:water[level=0]", "minecraft:air"]);
+        assert_eq!(at(3, 130), "minecraft:oak_leaves");
     }
 }

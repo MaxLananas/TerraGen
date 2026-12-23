@@ -17,7 +17,6 @@ fn main() -> Result<()> {
     let size = s.size;
     let sel = Selection { x0: 0, y0: 0, z0: 0, x1: size[0] - 1, y1: size[1] - 1, z1: size[2] - 1 };
     let opts = ExportOptions {
-        excluded: vec!["minecraft:structure_void".into()],
         clouds: false,
         render_entities: false,
         download_skins: false,

@@ -60,7 +60,7 @@ Zones de référence :
 - Overpass refuse les demandes rapprochées, d'où les relances espacées dans `ign::openstreetmap`.
 - L'IGN renvoie parfois ses erreurs en XML avec un code 200.
 - `Scene::y_range` doit couvrir tout nouveau bloc ajouté.
-- Le collage se fait avec `//paste -o -m !structure_void`.
+- Hors de la sélection, le `.schem` contient de l'air : le collage se fait avec `//paste -o -a`, sinon l'air efface les alentours.
 
 ## Conventions
 
