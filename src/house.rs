@@ -2,16 +2,16 @@
 //! imite son voisin le plus proche ; côté cour, il reste nu. L'intérieur reste vide,
 //! seulement assombri derrière les fenêtres.
 
-use crate::par;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use crate::build::{Column, Rings};
 use crate::ground::hash;
+use crate::par;
 use crate::palette::{self, Block, Catalog, Lab};
 use crate::photo::{Album, Reading, Wall};
 use crate::projection::to_geo;
 use crate::trees::Decor;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 const DARK: &str = "minecraft:black_concrete";
 const NONE: u32 = u32::MAX;

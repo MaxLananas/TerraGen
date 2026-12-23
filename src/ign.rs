@@ -59,7 +59,7 @@ pub fn download(url: &str) -> Result<Vec<u8>> {
         match body {
             Ok(data) => return Ok(data),
             // 429 : trop de demandes à la fois, on réessaie.
-            Err(e @ ureq::Error::StatusCode(400..429 | 430..500)) => return Err(e.into()),
+            Err(e @ ureq::Error::StatusCode(400..=428 | 430..=499)) => return Err(e.into()),
             Err(e) => last = Some(e),
         }
     }

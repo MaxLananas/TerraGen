@@ -766,7 +766,7 @@ mod tests {
     #[test]
     fn recovers_a_wrong_heading() {
         let side = 700;
-        let flat = Relief { x0: -175., y0: -175., w: side, h: side, data: vec![0.; side * side] };
+        let flat = Relief { x0: -175., y0: -175., w: side, h: side, data: vec![0.; side * side], top: 0. };
         // Trois immeubles de hauteurs différentes autour de l'appareil.
         let mut data = vec![0f32; side * side];
         for (x0, y0, dx, dy, z) in [(20, 380, 300, 60, 18.), (400, 300, 80, 200, 9.), (300, 200, 90, 70, 26.)] {
@@ -774,7 +774,7 @@ mod tests {
                 (x0..x0 + dx).for_each(|x| data[y * side + x] = z);
             }
         }
-        let town = Relief { x0: -175., y0: -175., w: side, h: side, data };
+        let town = Relief { x0: -175., y0: -175., w: side, h: side, data, top: 26. };
         let roof = |k: usize| {
             let (sin, cos) = ((k as f64 / 2. - 180. + 75.).to_radians()).sin_cos();
             let slope = (4..260)
