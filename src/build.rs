@@ -335,7 +335,7 @@ pub fn build(zone: &[[f64; 2]], y_offset: i32, catalog: Option<&Catalog>, report
         let width = grid.w as usize;
         let site =
             Site { x0, z0, width, bounds, geo: &geo, ground: &ground, slope: &slope, surface: &surface, built: &built };
-        ground::paint(&site, catalog, report)?
+        crate::trace::time("sol : total", || ground::paint(&site, catalog, report))?
     } else {
         let blocks = vec!["minecraft:grass_block[snowy=false]".to_string()];
         ground::Paint { cells: vec![0; size], blocks, colors: vec![[50., 0., 0.]], ..Default::default() }
@@ -410,6 +410,7 @@ pub fn build(zone: &[[f64; 2]], y_offset: i32, catalog: Option<&Catalog>, report
             photo: &color,
             catalog,
         };
+        crate::trace::record(&format!("album : {} photos gardées", album.as_ref().map_or(0, |a| a.len())), 0., 0, true);
         town.raise(&plots, &|k| report("Bâtiments", &format!("murs, fenêtres et toit, {} sur {}", k + 1, plots.len())))
     } else {
         (Decor::default(), vec![None; size])

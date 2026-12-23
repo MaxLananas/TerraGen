@@ -1,6 +1,6 @@
 //! Téléchargement des données IGN (Géoplateforme), avec cache disque.
 
-use crate::{Result, paths};
+use crate::{Result, paths, trace};
 use serde_json::Value;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
@@ -55,7 +55,13 @@ pub fn download(url: &str) -> Result<Vec<u8>> {
     let mut last = None;
     for attempt in 0..3 {
         std::thread::sleep(Duration::from_secs(attempt));
-        let body = AGENT.get(url).call().and_then(|mut r| r.body_mut().with_config().limit(200 << 20).read_to_vec());
+        let start = std::time::Instant::now();
+        let head = AGENT.get(url).call();
+        trace::record(&format!("attente {}", trace::source(url)), start.elapsed().as_secs_f64(), 0, head.is_ok());
+        let start = std::time::Instant::now();
+        let body = head.and_then(|mut r| r.body_mut().with_config().limit(200 << 20).read_to_vec());
+        let size = body.as_ref().map_or(0, Vec::len);
+        trace::record(&format!("corps {}", trace::source(url)), start.elapsed().as_secs_f64(), size, body.is_ok());
         match body {
             Ok(data) => return Ok(data),
             // 429 : trop de demandes à la fois, on réessaie.
@@ -123,6 +129,7 @@ pub fn openstreetmap(query: &str) -> Result<Value> {
         let ask = |server: &'static str| {
             let (sender, query) = (sender.clone(), query.to_string());
             std::thread::spawn(move || {
+                let start = std::time::Instant::now();
                 let sent = AGENT
                     .post(server)
                     .config()
@@ -131,6 +138,7 @@ pub fn openstreetmap(query: &str) -> Result<Value> {
                     .header("User-Agent", concat!("terragen/", env!("CARGO_PKG_VERSION")))
                     .send_form([("data", query)])
                     .and_then(|mut r| r.body_mut().with_config().limit(200 << 20).read_to_vec());
+                trace::record(&format!("osm {server}"), start.elapsed().as_secs_f64(), 0, sent.is_ok());
                 let _ = sender.send(sent.ok());
             });
         };
@@ -322,7 +330,7 @@ pub fn picture(layer: &str, b: Bounds, size: f64) -> Result<Picture> {
         px,
         [width, height],
         3,
-        &|data| Ok(image::load_from_memory(&data)?.to_rgb8().into_raw()),
+        &|data| Ok(trace::time("décodage PNG", || image::load_from_memory(&data))?.to_rgb8().into_raw()),
     )?;
     let image = image::RgbImage::from_raw(width as u32, height as u32, raw).ok_or("image IGN incomplète")?;
     Ok(Picture { x0, y1, px, image })

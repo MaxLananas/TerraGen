@@ -953,6 +953,7 @@ pub fn paint(site: &Site, catalog: &Catalog, report: Report) -> Result<Paint> {
     // Chaque revêtement ne lit que les données communes : on les traite en même temps, sauf si la zone est
     // si grande que la mémoire ne suivrait pas.
     let lanes = ((1 << 23) / n.max(1)).max(1);
+    let painting = std::time::Instant::now();
     let painted = par::each_on(lanes, total, &|step| {
         let k = kinds[step];
         let done = started.fetch_add(1, Ordering::Relaxed);
@@ -1067,6 +1068,7 @@ pub fn paint(site: &Site, catalog: &Catalog, report: Report) -> Result<Paint> {
         let ramp: Vec<(String, Lab)> = ramp.iter().map(|b| (b.state.clone(), b.color)).collect();
         (ramp, chosen)
     });
+    crate::trace::record("sol : revêtements", painting.elapsed().as_secs_f64(), 0, true);
     for (ramp, chosen) in painted {
         let first = out.blocks.len() as u16;
         for (state, color) in ramp {

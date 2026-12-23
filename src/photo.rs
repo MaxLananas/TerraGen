@@ -1,7 +1,7 @@
 //! Façades lues sur les photos de rue libres de Panoramax : les vues à 360° sont recalées en comparant leur
 //! ligne de toits à celle du LiDAR, puis redressées sur chaque mur.
 
-use crate::{Result, par};
+use crate::{Result, par, trace};
 use crate::ign::{self, Bounds, Raster};
 use crate::palette::{Lab, from_srgb};
 use image::RgbImage;
@@ -256,7 +256,7 @@ impl Album {
             Bounds { lon0: zone.lon0 - dx, lat0: zone.lat0 - dy, lon1: zone.lon1 + dx, lat1: zone.lat1 + dy }
         };
         let mut found = HashMap::new();
-        search(grow(20.), 0, &mut found)?;
+        trace::time("photos : recherche", || search(grow(20.), 0, &mut found))?;
         // Une photo tous les quelques mètres suffit, mais on garde plusieurs passages : pluie, nuit, arbres.
         let mut ids: Vec<&String> = found.keys().collect();
         ids.sort();
@@ -277,20 +277,26 @@ impl Album {
             return Ok(None);
         }
         let wide = grow(REACH + 25.);
-        let (mns, mnt) = std::thread::scope(|s| {
-            let a = s.spawn(|| ign::lidar("MNS", wide).map_err(|e| e.to_string()));
-            let b = s.spawn(|| ign::lidar("MNT", wide).map_err(|e| e.to_string()));
-            (a.join().unwrap(), b.join().unwrap())
+        let (mns, mnt) = trace::time("photos : LiDAR élargi", || {
+            std::thread::scope(|s| {
+                let a = s.spawn(|| ign::lidar("MNS", wide).map_err(|e| e.to_string()));
+                let b = s.spawn(|| ign::lidar("MNT", wide).map_err(|e| e.to_string()));
+                (a.join().unwrap(), b.join().unwrap())
+            })
         });
-        let (surface, soil) = (Relief::new(&mns?, &frame, wide), Relief::new(&mnt?, &frame, wide));
+        let (mns, mnt) = (mns?, mnt?);
+        let (surface, soil) =
+            trace::time("photos : grilles", || (Relief::new(&mns, &frame, wide), Relief::new(&mnt, &frame, wide)));
 
         let load = |f: &Value| -> Option<Shot> {
-            let raw = ign::fetch(f["assets"]["sd"]["href"].as_str()?).ok()?;
-            let image = image::load_from_memory(&raw).ok()?.to_rgb8();
+            let file = || ign::fetch(f["assets"]["sd"]["href"].as_str()?).ok();
+            let raw = trace::time("photos : lecture ou téléchargement", file)?;
+            let image = trace::time("photos : décodage", || image::load_from_memory(&raw)).ok()?.to_rgb8();
             let c = &f["geometry"]["coordinates"];
             let at = frame.flat([c[0].as_f64()?, c[1].as_f64()?]);
             let heading = f["properties"]["view:azimuth"].as_f64()?;
-            let (at, yaw, error) = align(&skyline(&image), at, heading, &surface, &soil)?;
+            let seen = trace::time("photos : ligne de toits", || skyline(&image));
+            let (at, yaw, error) = trace::time("photos : recalage", || align(&seen, at, heading, &surface, &soil))?;
             let eye = soil.at(at[0], at[1])? + EYE;
             Some(Shot { file: raw, at, eye, yaw: yaw.to_radians(), error })
         };
@@ -332,7 +338,10 @@ impl Album {
         // Décodée hors du verrou : les autres fils continuent pendant ce temps.
         let entry = match known {
             Some(entry) => entry,
-            None => (k, Arc::new(image::load_from_memory(&self.shots[k].file).ok()?.to_rgb8())),
+            None => {
+                let open = || image::load_from_memory(&self.shots[k].file);
+                (k, Arc::new(trace::time("façades : redécodage", open).ok()?.to_rgb8()))
+            }
         };
         let image = entry.1.clone();
         let mut opened = self.opened.lock().unwrap();
@@ -368,13 +377,16 @@ impl Album {
             .collect();
         near.sort_by(|a, b| a.0.total_cmp(&b.0));
         let seen = near.iter().filter(|(_, k)| !hidden(wall.front, self.frame.geo(self.shots[*k].at))).take(6);
-        let mut views: Vec<Facade> =
-            seen.filter_map(|(_, k)| Facade::new(&self.shots[*k], &*self.image(*k)?, wall, a, b)).collect();
+        let flatten = |k: usize| {
+            let image = self.image(k)?;
+            trace::time("façades : redressement", || Facade::new(&self.shots[k], &image, wall, a, b))
+        };
+        let mut views: Vec<Facade> = seen.filter_map(|(_, k)| flatten(*k)).collect();
         views.sort_by(|a, b| a.doubt.total_cmp(&b.doubt));
         // La plus sûre qui soit lisible ; à fiabilité voisine, celle où l'on voit le plus d'ouvertures.
         let mut best: Option<(f64, usize, Reading)> = None;
         for (k, view) in views.iter().enumerate() {
-            let Some(reading) = view.read(wall) else { continue };
+            let Some(reading) = trace::time("façades : lecture", || view.read(wall)) else { continue };
             let value = 0.05 * reading.holes.len().min(8) as f64 + if reading.legible { 1. } else { 0. } - view.doubt;
             if best.as_ref().is_none_or(|b| value > b.0) {
                 best = Some((value, k, reading));
