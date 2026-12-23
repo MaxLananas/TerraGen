@@ -19,7 +19,7 @@ jobs:
           git worktree add ../base 3097aa1
           (cd ../base && cargo build --release && cp target/release/terragen /tmp/avant)
           cargo build --release && cp target/release/terragen /tmp/apres
-          cargo test --release --test minecraft -- --ignored
+          cargo test --release --test minecraft -- --ignored > jar.txt 2>&1 || { echo "::error::$(grep -v Compiling jar.txt | grep -E -A4 'panicked|^error' | tr '\n' ' ' | head -c 900)"; ls -la ~/.cache/terragen | head; }
       - name: Montmartre
         run: |
           Z="48.8862,2.3385 48.8862,2.3405 48.8874,2.3405 48.8874,2.3385"
