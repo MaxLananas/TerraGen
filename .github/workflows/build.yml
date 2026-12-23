@@ -46,7 +46,7 @@ jobs:
           if [ "${{ matrix.name }}" = windows ]; then
             cp target/release/terragen.exe dist/TerraGen.exe
           else
-            tar -czf dist/TerraGen-linux-x86_64.tar.gz -C target/release terragen -C ../.. THIRD_PARTY.md
+            tar -czf dist/TerraGen-linux-x86_64.tar.gz -C target/release terragen -C ../.. LICENSE THIRD_PARTY.md
             ./target/release/terragen --version
           fi
 

@@ -114,6 +114,10 @@ On Linux, the packages needed are listed in [`build.yml`](.github/workflows/buil
 - Projection ported from [Terra++](https://github.com/BuildTheEarth/terraplusplus).
 - Block models and preview from [MC Exporter](https://github.com/SkyNigh1/mc-exporter).
 
-Licenses are detailed in [THIRD_PARTY.md](THIRD_PARTY.md). If you publish what you generate, please credit the data sources.
+If you publish what you generate, please credit the data sources.
+
+## License
+
+[MIT](LICENSE). Third-party code and data are listed in [THIRD_PARTY.md](THIRD_PARTY.md).
 
 TerraGen is not affiliated with Mojang, Microsoft or BuildTheEarth.
