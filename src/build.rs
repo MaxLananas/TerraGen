@@ -148,6 +148,28 @@ struct Grid {
     l: i32,
 }
 
+/// Colonnes d'un seul tenant, par les côtés.
+fn groups(grid: &Grid, cells: &std::collections::HashSet<usize>) -> Vec<Vec<usize>> {
+    let mut left = cells.clone();
+    let mut order: Vec<usize> = cells.iter().copied().collect();
+    order.sort_unstable();
+    let mut out = Vec::new();
+    for start in order {
+        if !left.remove(&start) {
+            continue;
+        }
+        let mut group = vec![start];
+        let mut k = 0;
+        while k < group.len() {
+            let (x, z) = ((group[k] as i32 % grid.w) + grid.x0, (group[k] as i32 / grid.w) + grid.z0);
+            group.extend(sides([x, z]).iter().filter_map(|c| grid.index(*c)).filter(|i| left.remove(i)));
+            k += 1;
+        }
+        out.push(group);
+    }
+    out
+}
+
 impl Grid {
     fn index(&self, [x, z]: [i32; 2]) -> Option<usize> {
         let (x, z) = (x - self.x0, z - self.z0);
@@ -282,7 +304,7 @@ pub fn build(zone: &[[f64; 2]], y_offset: i32, catalog: Option<&Catalog>, report
         wall.sort();
         wall.dedup();
         let is_wall: std::collections::HashSet<_> = wall.iter().copied().collect();
-        let cells: Vec<usize> = s.cells.iter().filter_map(|c| grid.index(*c)).collect();
+        let mut cells: Vec<usize> = s.cells.iter().filter_map(|c| grid.index(*c)).collect();
         // Bande de toit juste derrière les murs.
         let band: Vec<f64> = s
             .cells
@@ -296,6 +318,19 @@ pub fn build(zone: &[[f64; 2]], y_offset: i32, catalog: Option<&Catalog>, report
         if gutter - base < 1.5 {
             ignored += 1;
             continue;
+        }
+        // Le cadastre dessine souvent l'îlot plein : là où le LiDAR voit le sol, c'est une cour.
+        if gutter - base >= 5. {
+            let open: std::collections::HashSet<usize> =
+                cells.iter().copied().filter(|&i| surface[i].is_some_and(|h| h - ground[i] < 2.)).collect();
+            let courts = groups(&grid, &open);
+            let yard: std::collections::HashSet<usize> =
+                courts.into_iter().filter(|g| g.len() >= 9).flatten().collect();
+            // Jamais au point de vider le bâtiment : le LiDAR peut dater d'avant sa construction.
+            if 2 * yard.len() < cells.len() {
+                cells.retain(|i| !yard.contains(i));
+                wall.retain(|c| grid.index(*c).is_none_or(|i| !yard.contains(&i)));
+            }
         }
         let n = s.cells.len() as f64;
         let mid = |k: usize| s.cells.iter().map(|c| c[k] as f64 + 0.5).sum::<f64>() / n;

@@ -58,7 +58,7 @@ You need an internet connection, and the block textures of Minecraft Java. Terra
 | **Water** | real depth, banks and level |
 | **Trees** | found one by one in the LiDAR, then replaced by a model of the same type and size |
 | **Façades** | colours, windows, shutters and shopfronts read from street photos |
-| **Roofs** | shape from the LiDAR, colour from the aerial photo |
+| **Roofs** | shape from the LiDAR, colour from the aerial photo; mansards get a slate slope, a zinc top and dormers; courtyards are left open |
 
 Blocks are chosen for their **colour**, never for their name.
 
