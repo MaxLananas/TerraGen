@@ -1,0 +1,270 @@
+//! Téléchargement des données IGN (Géoplateforme), avec cache disque.
+
+use crate::{Result, paths};
+use serde_json::Value;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+use std::path::Path;
+use std::sync::LazyLock;
+use std::time::Duration;
+
+const EARTH: f64 = 6378137.0;
+const PIXEL: f64 = 0.5;
+
+/// Emprise géographique en degrés.
+#[derive(Clone, Copy, Debug)]
+pub struct Bounds {
+    pub lon0: f64,
+    pub lat0: f64,
+    pub lon1: f64,
+    pub lat1: f64,
+}
+
+pub struct Raster {
+    x0: f64,
+    y1: f64,
+    px: f64,
+    width: usize,
+    height: usize,
+    data: Vec<f32>,
+}
+
+/// Contours d'un bâtiment (extérieurs et cours), en longitude / latitude.
+pub struct Footprint {
+    pub rings: Vec<Vec<[f64; 2]>>,
+    pub props: Value,
+}
+
+fn mercator(lon: f64, lat: f64) -> [f64; 2] {
+    [EARTH * lon.to_radians(), EARTH * lat.to_radians().tan().asinh()]
+}
+
+static AGENT: LazyLock<ureq::Agent> = LazyLock::new(|| {
+    ureq::Agent::config_builder()
+        .timeout_connect(Some(Duration::from_secs(15)))
+        .timeout_global(Some(Duration::from_secs(180)))
+        .build()
+        .into()
+});
+
+pub fn download(url: &str) -> Result<Vec<u8>> {
+    let mut last = None;
+    for attempt in 0..3 {
+        std::thread::sleep(Duration::from_secs(attempt));
+        let body = AGENT.get(url).call().and_then(|mut r| r.body_mut().with_config().limit(200 << 20).read_to_vec());
+        match body {
+            Ok(data) => return Ok(data),
+            Err(e @ ureq::Error::StatusCode(400..500)) => return Err(e.into()),
+            Err(e) => last = Some(e),
+        }
+    }
+    Err(format!("téléchargement impossible : {}", last.unwrap()).into())
+}
+
+/// Écrit un fichier d'un bloc, pour ne jamais en laisser un à moitié écrit.
+pub fn save(path: &Path, data: &[u8]) -> Result<()> {
+    std::fs::create_dir_all(path.parent().unwrap())?;
+    let tmp = path.with_extension(format!("{:?}.tmp", std::thread::current().id()));
+    std::fs::write(&tmp, data)?;
+    Ok(std::fs::rename(&tmp, path)?)
+}
+
+/// Télécharge une ressource IGN, avec cache disque.
+pub fn fetch(url: &str) -> Result<Vec<u8>> {
+    cached(url, || {
+        let data = download(url)?;
+        // L'IGN renvoie certaines erreurs en XML avec un code 200.
+        if data.starts_with(b"<") {
+            return Err(format!("réponse IGN : {}", String::from_utf8_lossy(&data)).into());
+        }
+        Ok(data)
+    })
+}
+
+fn cached(key: &str, load: impl FnOnce() -> Result<Vec<u8>>) -> Result<Vec<u8>> {
+    let mut hasher = DefaultHasher::new();
+    key.hash(&mut hasher);
+    let path = paths::cache_dir().join(format!("{:016x}", hasher.finish()));
+    if let Ok(data) = std::fs::read(&path) {
+        return Ok(data);
+    }
+    let data = load()?;
+    save(&path, &data)?;
+    Ok(data)
+}
+
+/// Requête OpenStreetMap, essayée sur plusieurs serveurs Overpass publics.
+pub fn openstreetmap(query: &str) -> Result<Value> {
+    const MAIN: &str = "https://overpass-api.de/api/interpreter";
+    // Le serveur principal refuse les demandes trop rapprochées : on y revient entre les autres.
+    const SERVERS: [&str; 9] = [
+        MAIN,
+        "https://overpass.kumi.systems/api/interpreter",
+        MAIN,
+        "https://overpass.private.coffee/api/interpreter",
+        MAIN,
+        "https://maps.mail.ru/osm/tools/overpass/api/interpreter",
+        MAIN,
+        MAIN,
+        MAIN,
+    ];
+    // Les serveurs surchargés renvoient parfois une page d'erreur avec un code 200.
+    let valid = |data: &[u8]| {
+        serde_json::from_slice::<Value>(data).ok().filter(|v| v["elements"].is_array() && v["remark"].is_null())
+    };
+    let data = cached(query, || {
+        // Souvent saturés : une demande toutes les 4 s, la première réponse gagne.
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let ask = |server: &'static str| {
+            let (sender, query) = (sender.clone(), query.to_string());
+            std::thread::spawn(move || {
+                let sent = AGENT
+                    .post(server)
+                    .config()
+                    .timeout_global(Some(Duration::from_secs(25)))
+                    .build()
+                    .header("User-Agent", concat!("terragen/", env!("CARGO_PKG_VERSION")))
+                    .send_form([("data", query)])
+                    .and_then(|mut r| r.body_mut().with_config().limit(200 << 20).read_to_vec());
+                let _ = sender.send(sent.ok());
+            });
+        };
+        let (start, mut asked, mut answered) = (std::time::Instant::now(), 0, 0);
+        while answered < SERVERS.len() && start.elapsed() < Duration::from_secs(70) {
+            let next = Duration::from_secs(4 * asked as u64);
+            if asked < SERVERS.len() && start.elapsed() >= next {
+                ask(SERVERS[asked]);
+                asked += 1;
+                continue;
+            }
+            let wait = if asked < SERVERS.len() { next - start.elapsed().min(next) } else { Duration::from_secs(25) };
+            let Ok(answer) = receiver.recv_timeout(wait) else { continue };
+            answered += 1;
+            if let Some(data) = answer.filter(|d| valid(d).is_some()) {
+                return Ok(data);
+            }
+        }
+        Err("aucun serveur OpenStreetMap ne répond".into())
+    })?;
+    valid(&data).ok_or_else(|| "réponse OpenStreetMap illisible".into())
+}
+
+/// Position d'une adresse ou d'un couple « lat, lon », en longitude / latitude.
+pub fn locate(query: &str) -> Result<[f64; 2]> {
+    let numbers: Vec<f64> = query.split([',', ' ']).filter_map(|s| s.parse().ok()).collect();
+    if let [lat, lon] = numbers[..] {
+        return Ok([lon, lat]);
+    }
+    let mut response =
+        AGENT.get("https://data.geopf.fr/geocodage/search").query("q", query).query("limit", "1").call()?;
+    let json: Value = serde_json::from_slice(&response.body_mut().read_to_vec()?)?;
+    let c = &json["features"][0]["geometry"]["coordinates"];
+    Ok([c[0].as_f64().ok_or("adresse introuvable")?, c[1].as_f64().ok_or("adresse introuvable")?])
+}
+
+/// Grille LiDAR HD : `MNT` (sol) ou `MNS` (dessus de tout), à 50 cm.
+pub fn lidar(kind: &str, b: Bounds) -> Result<Raster> {
+    let [x0, y0] = mercator(b.lon0, b.lat0);
+    let [x1, y1] = mercator(b.lon1, b.lat1);
+    let px = PIXEL / ((b.lat0 + b.lat1) / 2.).to_radians().cos();
+    let (width, height) = (((x1 - x0) / px).ceil() as usize, ((y1 - y0) / px).ceil() as usize);
+    let (x1, y0) = (x0 + width as f64 * px, y1 - height as f64 * px);
+    let raw = fetch(&format!(
+        "https://data.geopf.fr/wms-r/wms?SERVICE=WMS&VERSION=1.3.0&REQUEST=GetMap\
+         &LAYERS=IGNF_LIDAR-HD_{kind}_ELEVATION.ELEVATIONGRIDCOVERAGE.WGS84G&STYLES=&CRS=EPSG:3857\
+         &BBOX={x0},{y0},{x1},{y1}&WIDTH={width}&HEIGHT={height}&FORMAT=image/x-bil;bits=32"
+    ))?;
+    if raw.len() != width * height * 4 {
+        return Err(format!("grille {kind} incomplète").into());
+    }
+    let data = raw.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
+    Ok(Raster { x0, y1, px, width, height, data })
+}
+
+/// Image géoréférencée (photo aérienne, carte de couverture du sol).
+pub struct Picture {
+    x0: f64,
+    y1: f64,
+    px: f64,
+    image: image::RgbImage,
+}
+
+/// Couche image de l'IGN dans l'emprise, à `size` mètres par pixel.
+pub fn picture(layer: &str, b: Bounds, size: f64) -> Result<Picture> {
+    let [x0, y0] = mercator(b.lon0, b.lat0);
+    let [x1, y1] = mercator(b.lon1, b.lat1);
+    let px = size / ((b.lat0 + b.lat1) / 2.).to_radians().cos();
+    let (width, height) = (((x1 - x0) / px).ceil(), ((y1 - y0) / px).ceil());
+    let (x1, y0) = (x0 + width * px, y1 - height * px);
+    let raw = fetch(&format!(
+        "https://data.geopf.fr/wms-r/wms?SERVICE=WMS&VERSION=1.3.0&REQUEST=GetMap&LAYERS={layer}&STYLES=\
+         &CRS=EPSG:3857&BBOX={x0},{y0},{x1},{y1}&WIDTH={width}&HEIGHT={height}&FORMAT=image/png"
+    ))?;
+    Ok(Picture { x0, y1, px, image: image::load_from_memory(&raw)?.to_rgb8() })
+}
+
+impl Picture {
+    pub fn sample(&self, lon: f64, lat: f64) -> Option<[u8; 3]> {
+        let [mx, my] = mercator(lon, lat);
+        let (x, y) = ((mx - self.x0) / self.px, (self.y1 - my) / self.px);
+        (x >= 0. && y >= 0.).then(|| self.image.get_pixel_checked(x as u32, y as u32).map(|p| p.0))?
+    }
+}
+
+impl Raster {
+    /// Altitude interpolée, `None` hors de la grille ou sans donnée.
+    pub fn sample(&self, lon: f64, lat: f64) -> Option<f64> {
+        let [mx, my] = mercator(lon, lat);
+        let (x, y) = ((mx - self.x0) / self.px - 0.5, (self.y1 - my) / self.px - 0.5);
+        if x < 0. || y < 0. || x >= (self.width - 1) as f64 || y >= (self.height - 1) as f64 {
+            return None;
+        }
+        let (i, j) = (x as usize, y as usize);
+        let (fx, fy) = (x.fract(), y.fract());
+        let at = |i: usize, j: usize| {
+            let v = self.data[j * self.width + i] as f64;
+            (-500. ..9000.).contains(&v).then_some(v)
+        };
+        let top = at(i, j)? * (1. - fx) + at(i + 1, j)? * fx;
+        let bottom = at(i, j + 1)? * (1. - fx) + at(i + 1, j + 1)? * fx;
+        Some(top * (1. - fy) + bottom * fy)
+    }
+}
+
+/// Bâtiments d'une couche WFS dans l'emprise.
+pub fn buildings(layer: &str, b: Bounds) -> Result<Vec<Footprint>> {
+    const PAGE: usize = 5000;
+    let raw = fetch(&format!(
+        "https://data.geopf.fr/wfs/ows?SERVICE=WFS&VERSION=2.0.0&REQUEST=GetFeature\
+         &OUTPUTFORMAT=application/json&SRSNAME=EPSG:4326&COUNT={PAGE}&TYPENAMES={layer}\
+         &BBOX={},{},{},{},urn:ogc:def:crs:EPSG::4326",
+        b.lat0, b.lon0, b.lat1, b.lon1
+    ))?;
+    let json: Value = serde_json::from_slice(&raw)?;
+    let features = json["features"].as_array().ok_or("réponse WFS inattendue")?;
+    if features.len() >= PAGE {
+        return Err("trop de bâtiments, réduis la zone".into());
+    }
+    let ring = |r: &Value| -> Vec<[f64; 2]> {
+        r.as_array().into_iter().flatten().filter_map(|c| Some([c[0].as_f64()?, c[1].as_f64()?])).collect()
+    };
+    Ok(features
+        .iter()
+        .map(|f| {
+            let coords = &f["geometry"]["coordinates"];
+            let kind = f["geometry"]["type"].as_str().unwrap_or("");
+            // Une ligne simple n'a qu'un niveau de listes, contre deux pour un polygone.
+            if kind == "LineString" {
+                return Footprint { rings: vec![ring(coords)], props: f["properties"].clone() };
+            }
+            let polygons: Vec<&Value> = match kind {
+                "MultiPolygon" => coords.as_array().into_iter().flatten().collect(),
+                _ => vec![coords],
+            };
+            Footprint {
+                rings: polygons.iter().flat_map(|p| p.as_array().into_iter().flatten().map(ring)).collect(),
+                props: f["properties"].clone(),
+            }
+        })
+        .collect())
+}

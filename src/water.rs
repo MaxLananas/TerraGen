@@ -1,0 +1,423 @@
+//! Eau : contours de la BD TOPO complétés par CoSIA, niveau lu sur le LiDAR, fond creusé selon la largeur.
+//!
+//! Chaque plan d'eau est mis de niveau. Une rivière en pente descend par biefs plats, séparés par des seuils :
+//! rien ne se met à couler après le collage.
+
+use crate::ground::{Field, Site, neighbours, noise, quantile};
+use crate::ign::{self, Footprint};
+use crate::progress::{Report, Waiting};
+use crate::projection::from_geo;
+use crate::{Result, build};
+use std::collections::HashSet;
+
+/// Marge autour de la zone pour connaître la vraie largeur d'une rivière coupée par la sélection.
+const PAD: i32 = 120;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Pool {
+    /// Bloc d'eau le plus haut.
+    pub level: i32,
+    /// Bloc du fond ; égal à `level` sur un seuil, sans eau au-dessus.
+    pub bed: i32,
+    pub swimming: bool,
+}
+
+#[derive(Default)]
+pub struct Water {
+    pub cells: Vec<Option<Pool>>,
+    /// Hauteur minimale du sol, pour que la rive retienne l'eau.
+    pub shore: Vec<i32>,
+}
+
+/// Indications de la carte de couverture du sol, par colonne.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Hint {
+    Water,
+    Swimming,
+    /// Quai, mur ou chaussée.
+    Hard,
+    Natural,
+}
+
+/// Un cours d'eau trop étroit pour avoir un contour : point, altitude de l'eau.
+struct Thread {
+    points: Vec<([f64; 2], f64)>,
+    half: f64,
+}
+
+fn thread(f: &Footprint, site: &Site, field: &Field, scale: f64) -> Option<Thread> {
+    let line: Vec<[f64; 2]> = f.rings.iter().flatten().filter_map(|p| from_geo(p[0], p[1])).collect();
+    let half = match f.props["classe_de_largeur"].as_str().unwrap_or("") {
+        "Entre 5 et 15 m" => 4.,
+        "Entre 15 et 50 m" => 12.,
+        "Plus de 50 m" => 25.,
+        _ => 1.2,
+    } * scale;
+    let height = |p: [f64; 2]| Some(site.ground[site.cell(field, p.map(|v| v.floor() as i32))?]);
+    // Un point par bloc, avec sa direction.
+    let mut steps: Vec<([f64; 2], [f64; 2])> = Vec::new();
+    for pair in line.windows(2) {
+        let d = [pair[1][0] - pair[0][0], pair[1][1] - pair[0][1]];
+        let length = d[0].hypot(d[1]);
+        for k in 0..length.ceil() as usize {
+            let t = k as f64 / length;
+            steps.push(([pair[0][0] + t * d[0], pair[0][1] + t * d[1]], [-d[1] / length, d[0] / length]));
+        }
+    }
+    // Le tracé est précis à quelques mètres : on le recale au creux du terrain.
+    let shifts: Vec<f64> = steps
+        .iter()
+        .map(|(p, side)| {
+            let cost = |o: f64| height([p[0] + o * side[0], p[1] + o * side[1]]).map(|h| h + 0.04 * o.abs());
+            let tries = (-5..=5).filter_map(|o| Some((cost(o as f64)?, o as f64)));
+            tries.min_by(|a, b| a.0.total_cmp(&b.0)).map_or(0., |t| t.1)
+        })
+        .collect();
+    let mut points: Vec<([f64; 2], f64)> = Vec::new();
+    for (i, (p, side)) in steps.iter().enumerate() {
+        let near = &shifts[i.saturating_sub(6)..(i + 7).min(shifts.len())];
+        let o = near.iter().sum::<f64>() / near.len() as f64;
+        let q = [p[0] + o * side[0], p[1] + o * side[1]];
+        let low = (-1..=1).filter_map(|k| height([q[0] + k as f64 * side[0], q[1] + k as f64 * side[1]]));
+        let low = low.fold(f64::MAX, f64::min);
+        if low < f64::MAX {
+            points.push((q, low));
+        }
+    }
+    if points.len() < 3 {
+        return None;
+    }
+    let reversed = match f.props["sens_de_l_ecoulement"].as_str() {
+        Some("Sens direct") => false,
+        Some("Sens inverse") => true,
+        _ => points[0].1 < points[points.len() - 1].1,
+    };
+    if reversed {
+        points.reverse();
+    }
+    // L'eau ne remonte jamais ; une bosse sur son trajet est un remblai, elle passe dessous en buse.
+    let mut level = f64::MAX;
+    let (mut kept, mut open) = (Vec::new(), Vec::new());
+    for (p, h) in points {
+        level = level.min(h);
+        kept.push((p, level));
+        open.push(h - level < 1.);
+    }
+    // Ni goutte isolée, ni coupure d'un ou deux blocs.
+    for (value, shortest) in [(false, 5), (true, 6)] {
+        let mut i = 0;
+        while i < open.len() {
+            let run = open[i..].iter().take_while(|&&o| o == open[i]).count();
+            if open[i] == value && run < shortest && i > 0 && i + run < open.len() {
+                open[i..i + run].fill(!value);
+            }
+            i += run;
+        }
+    }
+    let points = kept.into_iter().zip(open).filter(|p| p.1).map(|p| p.0).collect();
+    Some(Thread { points, half })
+}
+
+/// Distance à la rive la plus proche, et cette rive. `None` : pas de rive connue.
+fn shores(mask: &[bool], w: usize) -> Vec<Option<(f64, usize)>> {
+    let l = mask.len() / w;
+    let mut near: Vec<Option<(f64, usize)>> = mask.iter().enumerate().map(|(i, m)| (!m).then_some((0., i))).collect();
+    let gap = |i: usize, s: usize| {
+        let (dx, dz) = ((i % w) as f64 - (s % w) as f64, (i / w) as f64 - (s / w) as f64);
+        dx.hypot(dz)
+    };
+    for _ in 0..2 {
+        for back in [false, true] {
+            for k in 0..mask.len() {
+                let i = if back { mask.len() - 1 - k } else { k };
+                let (x, z) = ((i % w) as i32, (i / w) as i32);
+                for [a, b] in build::around([x, z], 1) {
+                    if a < 0 || b < 0 || a >= w as i32 || b >= l as i32 {
+                        continue;
+                    }
+                    if let Some((_, s)) = near[b as usize * w + a as usize] {
+                        let d = gap(i, s);
+                        if near[i].is_none_or(|n| d < n.0) {
+                            near[i] = Some((d, s));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    near
+}
+
+/// Valeur la plus fréquente ; à égalité, la plus basse.
+fn mode(v: impl Iterator<Item = i32>) -> Option<i32> {
+    let mut v: Vec<i32> = v.collect();
+    v.sort();
+    v.chunk_by(|a, b| a == b).rev().max_by_key(|c| c.len()).map(|c| c[0])
+}
+
+/// Taille et forme d'une piscine : remplit bien le plus petit rectangle qui l'entoure.
+fn pool_shaped(cells: &[usize], swimming: &[bool], w: usize, scale: f64) -> bool {
+    let area = cells.len() as f64 / (scale * scale);
+    let box_area = (0..18).map(|k| {
+        let (s, c) = (k as f64 * 5f64.to_radians()).sin_cos();
+        let side = |a: f64, b: f64| {
+            let v = cells.iter().map(|&i| (i % w) as f64 * a + (i / w) as f64 * b);
+            let (lo, hi) = v.fold((f64::MAX, f64::MIN), |(lo, hi), v| (lo.min(v), hi.max(v)));
+            hi - lo + 1.
+        };
+        side(c, s) * side(-s, c)
+    });
+    let filled = cells.len() as f64 / box_area.fold(f64::MAX, f64::min);
+    let blue = cells.iter().filter(|&&i| swimming[i]).count() * 2 > cells.len();
+    blue && area < 1400. && filled > if area < 120. { 0.6 } else { 0.8 }
+}
+
+/// `scale` : blocs par mètre.
+pub fn find(site: &Site, field: &Field, hints: &[Hint], scale: f64, report: Report) -> Result<Water> {
+    let wait = Waiting::new(report, "Téléchargement de l'eau", &["rivières et étangs", "ruisseaux"]);
+    let (areas, lines) = std::thread::scope(|s| {
+        let a = s.spawn(|| {
+            wait.track("rivières et étangs", || ign::buildings("BDTOPO_V3:surface_hydrographique", site.bounds))
+        });
+        let b = s.spawn(|| wait.track("ruisseaux", || ign::buildings("BDTOPO_V3:troncon_hydrographique", site.bounds)));
+        (a.join().unwrap(), b.join().unwrap())
+    });
+    report("Calcul de l'eau", "contours");
+    // Les eaux souterraines ou à sec une partie de l'année ne comptent que si CoSIA y voit de l'eau.
+    let open = |f: &&Footprint| {
+        f.props["position_par_rapport_au_sol"].as_str().is_none_or(|p| p == "0")
+            && f.props["persistance"].as_str().is_none_or(|p| p == "Permanent")
+    };
+    let n = hints.len();
+    let (w, wide) = (field.w, field.w + 2 * PAD as usize);
+    let outer = |i: usize| (i / w + PAD as usize) * wide + i % w + PAD as usize;
+    let mut far = vec![false; wide * (field.l + 2 * PAD as usize)];
+    // Plan d'eau dormante de chaque colonne : son niveau est forcément le même partout.
+    let mut still = vec![0; n];
+    for (id, f) in areas?.iter().filter(open).enumerate() {
+        let calm = !f.props["nature"].as_str().is_none_or(|k| k.starts_with("Ecoulement") || k == "Canal");
+        let rings = f.rings.iter().map(|r| r.iter().filter_map(|p| from_geo(p[0], p[1])).collect()).collect();
+        for [x, z] in build::fill(&rings) {
+            if let Some(i) = site.cell(field, [x, z]).filter(|_| calm) {
+                still[i] = id + 1;
+            }
+            let (x, z) = (x - site.x0 + PAD, z - site.z0 + PAD);
+            if x >= 0 && z >= 0 && (x as usize) < wide && (z as usize) < far.len() / wide {
+                far[z as usize * wide + x as usize] = true;
+            }
+        }
+    }
+    let mapped: Vec<bool> = (0..n).map(|i| far[outer(i)]).collect();
+    let swimming: Vec<bool> = (0..n).map(|i| hints[i] == Hint::Swimming && !mapped[i]).collect();
+    let mut mask: Vec<bool> =
+        (0..n).map(|i| !site.built[i] && (mapped[i] || matches!(hints[i], Hint::Water | Hint::Swimming))).collect();
+    // Contours adoucis : ni dent, ni trou d'un seul bloc.
+    for _ in 0..2 {
+        let before = mask.clone();
+        for i in 0..n {
+            let c = [(i % w) as i32 + site.x0, (i / w) as i32 + site.z0];
+            let (mut wet, mut all) = (0, 0);
+            for j in build::around(c, 1).filter_map(|c| site.cell(field, c)) {
+                all += 1;
+                wet += before[j] as usize;
+            }
+            mask[i] = !site.built[i] && 2 * wet > all;
+        }
+    }
+    let mut height = site.ground.to_vec();
+    // Taches isolées de CoSIA : fontaine, bâche ou ombre, pas un plan d'eau.
+    for cells in field.components(&mask) {
+        let known = cells.iter().any(|&i| mapped[i]);
+        let mut h: Vec<f64> = cells.iter().map(|&i| height[i]).collect();
+        let sloped = quantile(&mut h, 0.9) - quantile(&mut h, 0.1) > 1.;
+        // CoSIA prend parfois un toit ou un manège bleu pour de l'eau. Absente de la BD TOPO, seule une piscine
+        // est crédible : au ras du sol, et de forme simple.
+        let flush = |i: &&usize| site.surface[**i].is_none_or(|t| t - site.ground[**i] < 0.4);
+        let raised = cells.iter().filter(flush).count() * 10 < cells.len() * 7;
+        if !known && (cells.len() < 12 || sloped || raised || !pool_shaped(&cells, &swimming, w, scale)) {
+            cells.iter().for_each(|&i| mask[i] = false);
+        }
+    }
+
+    let mut narrow = vec![f64::MAX; n];
+    for f in lines?.iter().filter(open).filter(|f| f.props["fictif"].as_bool() != Some(true)) {
+        let Some(t) = thread(f, site, field, scale) else { continue };
+        let r = t.half.ceil() as i32;
+        for (p, level) in &t.points {
+            for c in build::around(p.map(|v| v.floor() as i32), r) {
+                let Some(i) = site.cell(field, c) else { continue };
+                let d = (c[0] as f64 + 0.5 - p[0]).hypot(c[1] as f64 + 0.5 - p[1]);
+                let free = !site.built[i] && (!mask[i] || narrow[i] < f64::MAX);
+                if free && d <= t.half.max(0.8) && d < narrow[i] {
+                    narrow[i] = d;
+                    mask[i] = true;
+                    height[i] = *level;
+                }
+            }
+        }
+    }
+
+    report("Calcul de l'eau", "niveau");
+    let mut level = vec![i32::MIN; n];
+    let bank: Vec<f64> = shores(&mask, w).iter().map(|d| d.map_or(PAD as f64, |d| d.0)).collect();
+    let widest = |cells: &[usize]| cells.iter().map(|&i| bank[i]).fold(1., f64::max);
+    for cells in field.components(&mask) {
+        // Au ras de la rive, le LiDAR mélange l'eau et la berge.
+        let inner = |i: usize| narrow[i] < f64::MAX || neighbours(field, i).all(|j| mask[j]);
+        let mut h: Vec<f64> = cells.iter().filter(|&&i| inner(i)).map(|&i| height[i]).collect();
+        if h.is_empty() {
+            h = cells.iter().map(|&i| height[i]).collect();
+        }
+        let (low, middle, high) = (quantile(&mut h, 0.1), quantile(&mut h, 0.5), quantile(&mut h, 0.9));
+        if high - low < 0.7 {
+            cells.iter().for_each(|&i| level[i] = middle.floor() as i32);
+        } else {
+            let mut weight = vec![0.; n];
+            cells.iter().for_each(|&i| weight[i] = if inner(i) { 1. } else { 0.02 });
+            let (smooth, _) = field.blur(&height, &weight, widest(&cells).clamp(7., 30.));
+            cells.iter().for_each(|&i| level[i] = smooth[i].floor() as i32);
+        }
+    }
+    let mut calm: Vec<Vec<usize>> = vec![Vec::new(); still.iter().max().map_or(0, |m| m + 1)];
+    (0..n).filter(|&i| mask[i] && still[i] > 0).for_each(|i| calm[still[i]].push(i));
+    for cells in calm.iter().filter(|c| !c.is_empty()) {
+        let mut h: Vec<f64> = cells.iter().map(|&i| height[i]).collect();
+        let l = quantile(&mut h, 0.5).floor() as i32;
+        cells.iter().for_each(|&i| level[i] = l);
+    }
+    // L'eau que CoSIA ajoute au bord d'un étang en fait partie.
+    let mut queue: Vec<usize> = (0..n).filter(|&i| mask[i] && still[i] > 0).collect();
+    while let Some(i) = queue.pop() {
+        for j in neighbours(field, i) {
+            if !mask[j] || still[j] > 0 || mapped[j] || narrow[j] < f64::MAX {
+                continue;
+            }
+            level[j] = level[i];
+            still[j] = still[i];
+            queue.push(j);
+        }
+    }
+    // Berge que le contour déborde : elle reste à sec.
+    for _ in 0..4 {
+        let before = mask.clone();
+        for i in (0..n).filter(|&i| before[i] && narrow[i] == f64::MAX && !swimming[i]) {
+            if site.ground[i] > level[i] as f64 + 2. && neighbours(field, i).any(|j| !before[j]) {
+                mask[i] = false;
+            }
+        }
+    }
+    for cells in field.components(&mask) {
+        if cells.len() < 4 {
+            cells.iter().for_each(|&i| mask[i] = false);
+        }
+    }
+    // Marches nettes entre deux biefs.
+    for _ in 0..3 {
+        let before = level.clone();
+        for i in (0..n).filter(|&i| mask[i] && still[i] == 0) {
+            let c = [(i % w) as i32 + site.x0, (i / w) as i32 + site.z0];
+            let near = build::around(c, 2).filter_map(|c| site.cell(field, c)).filter(|&j| mask[j]);
+            level[i] = mode(near.map(|j| before[j])).unwrap_or(before[i]);
+        }
+    }
+    // Un bief plus court que large n'est que du bruit : il rejoint son voisin.
+    for _ in 0..3 {
+        let mut levels: Vec<i32> = (0..n).filter(|&i| mask[i]).map(|i| level[i]).collect();
+        levels.sort();
+        levels.dedup();
+        for l in levels {
+            let reach: Vec<bool> = (0..n).map(|i| mask[i] && level[i] == l).collect();
+            for cells in field.components(&reach) {
+                let r = widest(&cells);
+                if cells.len() as f64 > 6. * r * r || still[cells[0]] > 0 {
+                    continue;
+                }
+                let around = cells.iter().flat_map(|&i| neighbours(field, i)).filter(|&j| mask[j] && level[j] != l);
+                if let Some(other) = mode(around.map(|j| level[j])) {
+                    cells.iter().for_each(|&i| level[i] = other);
+                }
+            }
+        }
+    }
+
+    report("Calcul de l'eau", "profondeur");
+    (0..n).for_each(|i| far[outer(i)] = mask[i]);
+    let near = shores(&far, wide);
+    let distance: Vec<f64> = (0..n).map(|i| near[outer(i)].map_or(PAD as f64, |d| d.0)).collect();
+    // Demi-largeur : rayon du plus grand disque d'eau qui passe par là.
+    let mut half = distance.clone();
+    let mut order: Vec<usize> = (0..n).filter(|&i| mask[i]).collect();
+    order.sort_by(|a, b| distance[*b].total_cmp(&distance[*a]));
+    let mut covered = vec![false; n];
+    for i in order {
+        if covered[i] {
+            continue;
+        }
+        let r = distance[i];
+        let c = [(i % w) as i32 + site.x0, (i / w) as i32 + site.z0];
+        for p in build::around(c, r as i32) {
+            if let Some(j) = site.cell(field, p).filter(|&j| mask[j]) {
+                let d = ((p[0] - c[0]) as f64).hypot((p[1] - c[1]) as f64);
+                if d <= r {
+                    half[j] = half[j].max(r);
+                    covered[j] |= d <= 0.7 * r;
+                }
+            }
+        }
+    }
+    let wet: Vec<f64> = mask.iter().map(|&m| m as u8 as f64).collect();
+    let (half, _) = field.blur(&half, &wet, 4.);
+    // Quai ou berge abrupte : profond dès le bord.
+    let steep: Vec<f64> = (0..n)
+        .map(|i| {
+            let Some((_, s)) = near[outer(i)].filter(|_| mask[i]) else { return 0. };
+            let (x, z) = ((s % wide) as i32 - PAD, (s / wide) as i32 - PAD);
+            let Some(j) = site.cell(field, [x + site.x0, z + site.z0]) else { return 0. };
+            (site.built[j] || hints[j] == Hint::Hard || site.ground[j] > level[i] as f64 + 3.) as u8 as f64
+        })
+        .collect();
+    let (steep, _) = field.blur(&steep, &wet, 4.);
+
+    let mut water = Water { cells: vec![None; n], shore: vec![i32::MIN; n] };
+    for i in (0..n).filter(|&i| mask[i]) {
+        let (x, z) = ((i % w) as f64, (i / w) as f64);
+        let width = 2. * half[i] / scale;
+        let depth = if swimming[i] {
+            if width < 2.5 { 1. } else { 2. }
+        } else {
+            // Loi usuelle largeur-profondeur : 1 m pour 3 m de large, 3 m pour 50, 4,5 m pour 130.
+            let full = 0.6 * width.powf(0.42);
+            let t = (distance[i] / half[i].max(1.)).min(1.);
+            let bowl = 1. - (1. - t) * (1. - t);
+            let shape = bowl + steep[i] * 0.7 * (1. - bowl);
+            full * shape + (noise(x / 9., z / 9., 21) - 0.5) * (full - 1.5).clamp(0., 0.7)
+        };
+        // Au bord d'une marche, un seuil de cailloux affleure et retient le bief du haut.
+        let sill = neighbours(field, i).any(|j| mask[j] && level[j] < level[i]);
+        let bed = if sill { level[i] } else { level[i] - (depth.round() as i32).max(1) };
+        water.cells[i] = Some(Pool { level: level[i], bed, swimming: swimming[i] });
+    }
+    for i in (0..n).filter(|&i| !mask[i]) {
+        let wet = neighbours(field, i).filter_map(|j| water.cells[j]);
+        water.shore[i] = wet.map(|p| p.level).max().unwrap_or(i32::MIN);
+    }
+    Ok(water)
+}
+
+/// Rend une nature de sol aux colonnes que `dry` signale, prise chez leurs voisines.
+pub fn spread<T: Copy>(values: &mut [T], dry: &[bool], field: &Field) {
+    let mut left: HashSet<usize> = (0..dry.len()).filter(|&i| dry[i]).collect();
+    while !left.is_empty() {
+        let found: Vec<(usize, T)> = left
+            .iter()
+            .filter_map(|&i| neighbours(field, i).find(|j| !left.contains(j)).map(|j| (i, values[j])))
+            .collect();
+        if found.is_empty() {
+            break;
+        }
+        for (i, v) in found {
+            values[i] = v;
+            left.remove(&i);
+        }
+    }
+}

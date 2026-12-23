@@ -1,0 +1,25 @@
+[package]
+name = "terragen"
+version = "0.1.0"
+edition = "2024"
+description = "Turns an area of France selected on a map into a Minecraft schematic at 1:1 scale"
+repository = "https://github.com/SkyNigh1/TerraGen"
+publish = false
+
+[workspace]
+members = ["crates/mc-exporter"]
+
+[dependencies]
+eframe = "0.35.0"
+flate2 = "1.1"
+image = { version = "0.25.10", default-features = false, features = ["jpeg", "png"] }
+mc-exporter = { path = "crates/mc-exporter" }
+rfd = "0.18.0"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha1 = "0.10"
+ureq = "3"
+zip = { version = "9.5.1", default-features = false, features = ["deflate"] }
+
+[profile.dev]
+opt-level = 1

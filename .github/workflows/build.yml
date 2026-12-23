@@ -1,0 +1,63 @@
+# Builds and tests TerraGen for Windows and Linux.
+# When a release is published, the executables are attached to it.
+name: build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+  release:
+    types: [published]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            name: windows
+          - os: ubuntu-22.04
+            name: linux
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Linux libraries
+        if: matrix.name == 'linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libx11-dev libxcursor-dev libxrandr-dev libxi-dev \
+            libxkbcommon-dev libwayland-dev libgl1-mesa-dev libudev-dev
+
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --release
+
+      - name: Build and package
+        shell: bash
+        run: |
+          cargo build --release
+          mkdir dist
+          if [ "${{ matrix.name }}" = windows ]; then
+            cp target/release/terragen.exe dist/TerraGen.exe
+          else
+            tar -czf dist/TerraGen-linux-x86_64.tar.gz -C target/release terragen -C ../.. THIRD_PARTY.md
+            ./target/release/terragen --version
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: TerraGen-${{ matrix.name }}
+          path: dist/*
+
+      - name: Attach to the release
+        if: github.event_name == 'release'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "${{ github.event.release.tag_name }}" dist/* --clobber --repo "${{ github.repository }}"
