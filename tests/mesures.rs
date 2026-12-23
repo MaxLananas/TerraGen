@@ -1,12 +1,15 @@
 //! Banc d'essai sur les vraies données : temps, réseau, mémoire et empreinte du résultat, cache froid puis chaud.
+//! Les empreintes séparent sol, arbres et bâtiments, pour comparer deux versions du calcul.
 //!
 //! `cargo test --release --test mesures -- --ignored --nocapture`
 
 use sha1::{Digest, Sha1};
-use std::io::Write;
+use std::io::Write as _;
 use std::sync::Mutex;
 use std::time::Instant;
-use terragen::{app, minecraft, trace};
+use terragen::build::{self, Scene};
+use terragen::trees::Decor;
+use terragen::{minecraft, palette, schem, trace};
 
 const ZONES: [(&str, [[f64; 2]; 4]); 2] = [
     ("Montmartre", [[2.3385, 48.8862], [2.3405, 48.8862], [2.3405, 48.8874], [2.3385, 48.8874]]),
@@ -33,6 +36,27 @@ fn usage() -> (f64, f64) {
     ((ticks(11) + ticks(12)) / 100., peak.unwrap_or(0.) / 1024.)
 }
 
+fn short(text: &str) -> String {
+    Sha1::digest(text).iter().take(5).map(|b| format!("{b:02x}")).collect()
+}
+
+fn decor(d: &Decor) -> String {
+    let blocks: Vec<String> = d.blocks.iter().map(|b| format!("{} {} {}", b.0, b.1, d.states[b.2 as usize])).collect();
+    short(&blocks.join("\n"))
+}
+
+/// Sol, arbres, bâtiments.
+fn prints(s: &Scene) -> [String; 3] {
+    let name = |k: u16| s.surfaces[k as usize].0.as_str();
+    let columns = s.columns.iter().map(|c| {
+        c.map_or(String::new(), |c| {
+            let slab = c.slab.map(name);
+            format!("{} {} {:?} {} {} {} {slab:?}", c.ground, name(c.surface), c.water, c.low, c.retaining, c.rail)
+        })
+    });
+    [short(&columns.collect::<Vec<_>>().join("\n")), decor(&s.trees), decor(&s.houses)]
+}
+
 #[test]
 #[cfg_attr(not(target_os = "linux"), ignore)]
 fn zones_de_reference() {
@@ -40,11 +64,13 @@ fn zones_de_reference() {
         minecraft::download_jar().unwrap();
     }
     let reg = minecraft::load_registry(&minecraft::find_jar().unwrap()).unwrap();
+    let catalog = palette::catalog(&reg).unwrap();
     let cores = std::thread::available_parallelism().map_or(0, |n| n.get());
     for (name, zone) in ZONES {
-        for state in ["froid", "chaud"] {
+        // Froid une fois, puis chaud jusqu'à ne plus rien télécharger : seul ce dernier passage est comparable.
+        for pass in 0..12 {
             trace::take();
-            // « Remet à zéro » le pic de mémoire.
+            // Remet à zéro le pic de mémoire.
             let _ = std::fs::write("/proc/self/clear_refs", "5");
             let steps: Mutex<Vec<(String, Instant)>> = Mutex::default();
             let report = |step: &str, _: &str| {
@@ -53,43 +79,57 @@ fn zones_de_reference() {
                     steps.push((step.to_string(), Instant::now()));
                 }
             };
-            let path = std::env::temp_dir().join(format!("mesure-{name}-{state}.schem"));
             let (cpu, start) = (usage().0, Instant::now());
-            let result = app::generate(&zone, 0, Some(&reg), &path, true, &report);
+            let scene = build::build(&zone, 0, Some(&catalog), &report);
             let (wall, (end, peak)) = (start.elapsed().as_secs_f64(), usage());
-            let mut text = format!("{name}, cache {state}, {cores} cœurs : {wall:.2} s, CPU {:.2} s, {peak:.0} Mo", end - cpu);
-            match result {
-                Ok(g) => {
+            let stats = trace::take();
+            let settled = !stats.keys().any(|k| k.starts_with("attente") || k.starts_with("osm"));
+            let state = if pass == 0 { "FROID" } else if settled { "CHAUD COMPLET" } else { "chaud incomplet" };
+            let mut text = format!(
+                "{name}, {state} (passage {pass}), {cores} cœurs : {wall:.2} s, CPU {:.2} s, {peak:.0} Mo",
+                end - cpu
+            );
+            match &scene {
+                Ok(s) => {
+                    let write = Instant::now();
                     let mut raw = Vec::new();
-                    let file = std::fs::read(&path).unwrap();
-                    std::io::Read::read_to_end(&mut flate2::read::GzDecoder::new(&file[..]), &mut raw).unwrap();
-                    let hash: String = Sha1::digest(&raw).iter().take(6).map(|b| format!("{b:02x}")).collect();
+                    schem::write(s, None, &mut raw).unwrap();
                     text += &format!(
-                        "\nempreinte {hash}, {:?} blocs, {} bâtiments, {} arbres\n{}",
-                        g.size,
-                        g.buildings.len(),
-                        g.trees,
-                        g.warnings.join(" | ")
+                        " ; .schem {:.2} s, {} o\nempreintes sol, arbres, bâtiments {:?}\n{}",
+                        write.elapsed().as_secs_f64(),
+                        raw.len(),
+                        prints(s),
+                        s.warnings.join(" | ")
                     );
                 }
                 Err(e) => text += &format!("\nÉCHEC : {e}"),
             }
+            if pass > 0 && !settled {
+                let kept = stats.keys().find(|k| k.starts_with("album")).cloned().unwrap_or_default();
+                println!("{text}\n{kept}");
+                continue;
+            }
             let steps = steps.into_inner().unwrap();
             for (k, (step, at)) in steps.iter().enumerate() {
-                let next = steps.get(k + 1).map_or(start.elapsed().as_secs_f64(), |s| (s.1 - start).as_secs_f64());
-                text += &format!("\n  [{:.2}] {step}", next - (*at - start).as_secs_f64());
-            }
-            for (what, s) in trace::take() {
-                text += &format!(
-                    "\n  {what} : {} fois, {} échecs, {:.2} s cumulées, max {:.2} s, {:.2} Mo",
-                    s.count,
-                    s.failed,
-                    s.seconds,
-                    s.longest,
-                    s.bytes as f64 / 1e6
-                );
+                let next = steps.get(k + 1).map_or(wall, |s| (s.1 - start).as_secs_f64());
+                let took = next - (*at - start).as_secs_f64();
+                if took > 0.02 {
+                    text += &format!("\n[{took:.2}] {step}");
+                }
             }
             tell(&text);
+            let lines: Vec<String> = stats
+                .iter()
+                .map(|(what, s)| {
+                    let what = what.replace("_ELEVATION.ELEVATIONGRIDCOVERAGE.WGS84G", "");
+                    let (sum, max, size) = (s.seconds, s.longest, s.bytes as f64 / 1e6);
+                    format!("{what} : {}x {}ko {sum:.2}s max {max:.2}s {size:.1}Mo", s.count, s.failed)
+                })
+                .collect();
+            tell(&format!("{name}, {state}\n{}", lines.join("\n")));
+            if settled {
+                break;
+            }
         }
     }
 }
