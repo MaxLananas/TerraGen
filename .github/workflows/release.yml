@@ -1,4 +1,5 @@
 # Exécutables Windows et Linux, entièrement optimisés.
+
 # Attachés à la release quand on en publie une ; lançable à la main, et refaits quand le code change
 # sur une branche de travail, pour les télécharger et les essayer (artefacts de l'exécution).
 name: release
