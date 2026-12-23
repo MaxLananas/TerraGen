@@ -24,3 +24,12 @@ zip = { version = "9.5.1", default-features = false, features = ["deflate"] }
 
 [profile.dev]
 opt-level = 1
+
+# Compilation release réglée pour la vitesse d'exécution : LTO fin, un seul
+# groupe de code (meilleure propagation d'optimisations) et symboles retirés.
+# Le résultat est identique à un build par défaut, seulement bien plus rapide.
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true

@@ -8,9 +8,14 @@ use crate::palette::{self, Catalog};
 use crate::photo::Album;
 use crate::progress::{Report, Waiting};
 use crate::projection::{from_geo, to_geo};
+/// Parallélisation des boucles indépendantes (projection, échantillonnage LiDAR).
+use crate::par;
 use crate::trees::{self, Decor};
 
-const MAX_SIDE: i32 = 800;
+/// Le format `.schem` écrit largeur et longueur sur 16 bits.
+const FORMAT_SIDE: i32 = u16::MAX as i32;
+/// Au-delà, les tableaux de la zone dépasseraient la mémoire d'un ordinateur courant de très loin.
+const MAX_COLUMNS: u64 = 1 << 28;
 const NONE: u32 = u32::MAX;
 
 #[derive(Clone, Copy)]
@@ -129,6 +134,13 @@ fn median(mut v: Vec<f64>) -> Option<f64> {
     v.get(v.len() / 2).copied()
 }
 
+fn check_size(w: i64, l: i64) -> Result<()> {
+    if w.max(l) > FORMAT_SIDE as i64 || (w as u64).saturating_mul(l as u64) > MAX_COLUMNS {
+        return Err(format!("zone de {w} × {l} blocs : trop grande pour un seul .schem").into());
+    }
+    Ok(())
+}
+
 struct Grid {
     x0: i32,
     z0: i32,
@@ -162,9 +174,8 @@ pub fn build(zone: &[[f64; 2]], y_offset: i32, catalog: Option<&Catalog>, report
         points.iter().fold((f64::MAX, f64::MIN), |(lo, hi), p| (lo.min(p[k]), hi.max(p[k])))
     };
     let (sx, sz) = (range(&selection[0], 0), range(&selection[0], 1));
-    if (sx.1 - sx.0).max(sz.1 - sz.0) > MAX_SIDE as f64 {
-        return Err(format!("zone trop grande (maximum {MAX_SIDE} blocs de côté)").into());
-    }
+    // Vérifié avant tout téléchargement.
+    check_size((sx.1 - sx.0).ceil() as i64, (sz.1 - sz.0).ceil() as i64)?;
 
     let (lon, lat) = (range(zone, 0), range(zone, 1));
     let wfs = Bounds { lon0: lon.0, lat0: lat.0, lon1: lon.1, lat1: lat.1 };
@@ -195,18 +206,19 @@ pub fn build(zone: &[[f64; 2]], y_offset: i32, catalog: Option<&Catalog>, report
     let (gx, gz) = (range(&all, 0), range(&all, 1));
     let (x0, z0) = (gx.0.floor() as i32 - 2, gz.0.floor() as i32 - 2);
     let grid = Grid { x0, z0, w: gx.1.floor() as i32 + 3 - x0, l: gz.1.floor() as i32 + 3 - z0 };
-    if grid.w.max(grid.l) > 2 * MAX_SIDE {
-        return Err("un bâtiment dépasse beaucoup trop de la zone".into());
-    }
-    let size = (grid.w * grid.l) as usize;
+    check_size(grid.w as i64, grid.l as i64)?;
+    let size = grid.w as usize * grid.l as usize;
 
-    let mut geo = Vec::with_capacity(size);
-    for z in 0..grid.l {
-        for x in 0..grid.w {
-            let p = to_geo((x0 + x) as f64 + 0.5, (z0 + z) as f64 + 0.5);
-            geo.push(p.ok_or("point hors de France métropolitaine")?);
-        }
-    }
+    // Projection de la grille de blocs : chaque colonne est indépendante.
+    let projected: Vec<Option<[f64; 2]>> = par::map(size, &|i| {
+        let x = (i % grid.w as usize) as i32;
+        let z = (i / grid.w as usize) as i32;
+        to_geo((x0 + x) as f64 + 0.5, (z0 + z) as f64 + 0.5)
+    });
+    let geo: Vec<[f64; 2]> = projected
+        .into_iter()
+        .map(|p| p.ok_or("point hors de France métropolitaine"))
+        .collect::<std::result::Result<_, _>>()?;
     let (lon, lat) = (range(&geo, 0), range(&geo, 1));
     const MARGIN: f64 = 3e-5;
     let bounds = Bounds { lon0: lon.0 - MARGIN, lat0: lat.0 - MARGIN, lon1: lon.1 + MARGIN, lat1: lat.1 + MARGIN };
@@ -217,20 +229,21 @@ pub fn build(zone: &[[f64; 2]], y_offset: i32, catalog: Option<&Catalog>, report
         (a.join().unwrap(), b.join().unwrap())
     });
     let (mnt, mns) = (mnt?, mns?);
-    let ground: Vec<f64> = geo
-        .iter()
-        .map(|p| mnt.sample(p[0], p[1]).ok_or("pas de LiDAR HD sur toute la zone"))
-        .collect::<std::result::Result<_, _>>()?;
+    let ground: Vec<f64> = {
+        let sampled: Vec<Option<f64>> = par::map(size, &|i| mnt.sample(geo[i][0], geo[i][1]));
+        sampled
+            .into_iter()
+            .map(|h| h.ok_or("pas de LiDAR HD sur toute la zone"))
+            .collect::<std::result::Result<_, _>>()?
+    };
     // Dénivelé d'un bord à l'autre de chaque bloc.
-    let slope: Vec<f64> = (0..size)
-        .map(|i| {
-            let p = [(i as i32 % grid.w + x0) as f64 + 0.5, (i as i32 / grid.w + z0) as f64 + 0.5];
-            let at = |dx: f64, dz: f64| to_geo(p[0] + dx, p[1] + dz).and_then(|g| mnt.sample(g[0], g[1]));
-            let gap = |a: Option<f64>, b: Option<f64>| a.zip(b).map_or(0., |(a, b)| a - b);
-            gap(at(0.5, 0.), at(-0.5, 0.)).hypot(gap(at(0., 0.5), at(0., -0.5)))
-        })
-        .collect();
-    let surface: Vec<Option<f64>> = geo.iter().map(|p| mns.sample(p[0], p[1])).collect();
+    let slope: Vec<f64> = par::map(size, &|i| {
+        let p = [(i as i32 % grid.w + x0) as f64 + 0.5, (i as i32 / grid.w + z0) as f64 + 0.5];
+        let at = |dx: f64, dz: f64| to_geo(p[0] + dx, p[1] + dz).and_then(|g| mnt.sample(g[0], g[1]));
+        let gap = |a: Option<f64>, b: Option<f64>| a.zip(b).map_or(0., |(a, b)| a - b);
+        gap(at(0.5, 0.), at(-0.5, 0.)).hypot(gap(at(0., 0.5), at(0., -0.5)))
+    });
+    let surface: Vec<Option<f64>> = par::map(size, &|i| mns.sample(geo[i][0], geo[i][1]));
 
     // Altitudes de gouttière de la BD TOPO, posées sur la grille.
     let mut reference = vec![f64::NAN; size];
@@ -369,7 +382,7 @@ pub fn build(zone: &[[f64; 2]], y_offset: i32, catalog: Option<&Catalog>, report
             .zip(&votes)
             .map(|(p, v)| Plot { rings: &shapes[p.3].rings, gutter: p.0.gutter, props: card(v) })
             .collect();
-        let photo = ign::picture("ORTHOIMAGERY.ORTHOPHOTOS", bounds, 0.2)?;
+        let photo = paint.photo.take().ok_or("photo aérienne absente")?;
         let color = |i: usize| photo.sample(geo[i][0], geo[i][1]).map(palette::from_srgb);
         // Une photo sert si un bâtiment est à portée de lecture.
         let useful = |p: [f64; 2]| {
