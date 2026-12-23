@@ -1,4 +1,4 @@
-# TEMPORAIRE (5) : compare les générations réelles avant et après.
+# TEMPORAIRE (6) : compare les générations réelles avant et après.
 name: e2e
 on:
   push:
@@ -43,3 +43,14 @@ jobs:
             set -- $p
             echo "::notice::$1 / $2 : $(python3 tools/cmp_schem.py /tmp/$1.schem /tmp/$2.schem)"
           done
+      - name: Grande zone
+        shell: bash
+        run: |
+          Z="48.4440,2.7340 48.4440,2.7600 48.4600,2.7600 48.4600,2.7340"
+          for pass in 1 2; do
+            /usr/bin/time -f "%es %MkB" -o t.txt /tmp/apres gen /tmp/grand.schem $Z 2>&1 >out.txt \
+              | while IFS= read -r l; do echo "$(date +%s.%N) $l"; done > log.txt
+            echo "::notice::grande zone passage $pass : $(tail -1 t.txt) $(grep -oE '[0-9]+ bâtiments, [0-9]+ arbres.*' out.txt) | $(python3 tools/etapes.py < log.txt)"
+          done
+      - name: Exemples
+        run: cargo check --release --examples

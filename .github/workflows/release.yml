@@ -33,7 +33,9 @@ jobs:
             libxkbcommon-dev libwayland-dev libgl1-mesa-dev libudev-dev
 
       - uses: Swatinem/rust-cache@v2
-      - run: cargo test --release
+      - run: cargo test --release --workspace
+      # Les exemples servent au contrôle visuel : vérifiés ici pour alléger la CI de chaque envoi.
+      - run: cargo check --release --examples
 
       - name: Build and package
         shell: bash

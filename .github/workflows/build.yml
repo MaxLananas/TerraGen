@@ -30,7 +30,8 @@ jobs:
 
       - name: Version de Rust
         id: rust
-        run: echo "version=$(rustc -V | cut -d' ' -f2)" >> "$GITHUB_OUTPUT"
+        # Lire un fichier est instantané ; lancer `rustc` sur une machine neuve coûte plusieurs secondes.
+        run: echo "version=$(head -c 12 ~/.rustup/update-hashes/stable-* || echo stable)" >> "$GITHUB_OUTPUT"
 
       - uses: actions/cache@v5
         with:
@@ -38,15 +39,15 @@ jobs:
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             target
-          key: dev-${{ steps.rust.outputs.version }}-${{ hashFiles('Cargo.lock', '**/Cargo.toml') }}
-          restore-keys: dev-${{ steps.rust.outputs.version }}-
+          key: test-${{ steps.rust.outputs.version }}-${{ hashFiles('Cargo.lock', '**/Cargo.toml') }}
+          restore-keys: test-${{ steps.rust.outputs.version }}-
 
       - name: Tests
         # `bash` explicite : active pipefail, sinon `tee` masque l'échec de cargo.
         shell: bash
         run: |
           status=0
-          cargo test --workspace --message-format=short 2>&1 | tee test.log || status=$?
+          cargo test --workspace --lib --tests --message-format=short 2>&1 | tee test.log || status=$?
           # Les erreurs remontent en annotations, lisibles même sans les journaux complets.
           if [ "$status" -ne 0 ]; then
             grep -E "^(error|warning: unused)|: error|panicked|FAILED|^ +left|^ +right|^test .*FAILED" -A2 test.log \
