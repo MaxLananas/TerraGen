@@ -13,6 +13,7 @@ pub mod photo;
 pub mod progress;
 pub mod projection;
 pub mod relief;
+mod roof;
 pub mod schem;
 
 pub type Error = Box<dyn std::error::Error + Send + Sync>;

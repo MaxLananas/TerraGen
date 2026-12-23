@@ -86,6 +86,8 @@ struct Shell {
     edge: HashSet<usize>,
     raw: HashMap<usize, i32>,
     eave: HashMap<usize, i32>,
+    /// Pan de toit de chaque colonne intérieure, et sa pente.
+    pans: HashMap<usize, (usize, f64)>,
     /// Niveau du sol, et gouttière habituelle en demi-blocs.
     base: i32,
     usual: i32,
@@ -127,6 +129,26 @@ impl Site {
 fn median(v: &mut [i32]) -> Option<i32> {
     v.sort_unstable();
     v.get(v.len() / 2).copied()
+}
+
+/// Tuile de terre cuite ? La fiche de l'IGN (1 : tuile) dit ce qui est probable, la photo tranche pan par pan.
+fn is_clay(c: Lab, material: &str, slope: f64) -> bool {
+    let known = material.contains(['1', '2', '3', '4']);
+    let least = match (material.contains('1'), known) {
+        // Un pan incliné d'un toit de tuiles est en tuiles, même à l'ombre ; une terrasse claire, non.
+        (true, _) if slope > 0.15 => 0.8,
+        (true, _) => 1.2 + 0.08 * (c[0] - 60.).max(0.),
+        (_, false) => 2.4,
+        _ => 4.,
+    };
+    c[1] >= least && (0.2 * c[1]..1.6 * c[1]).contains(&c[2])
+}
+
+/// Vu d'avion, un toit de tuiles pâlit : la brume l'éclaircit et lui prend la moitié de sa couleur.
+fn terracotta(c: Lab) -> Lab {
+    let red = (1.8 * c[1]).clamp(5.8, 9.5);
+    // La terre cuite tire sur l'orangé, jamais sur le rose.
+    [(c[0] - 9.).clamp(47., 58.), red, (1.8 * c[2]).clamp(0.75 * red, 1.05 * red)]
 }
 
 fn closest(blocks: &[Block], color: Lab) -> Option<&Block> {
@@ -257,7 +279,7 @@ impl Town<'_> {
         let text = |k: &str| plot.props.and_then(|p| p[k].as_str()).unwrap_or("");
         let unique = plot.landmark || is_unique(text("nature"), text("usage_1"));
         let limit = if unique { i32::MAX } else { (2. * gutter) as i32 + 24 };
-        let raw: HashMap<usize, i32> = cells.iter().map(|&i| (i, height(i).clamp(2 * base + 6, limit))).collect();
+        let mut raw: HashMap<usize, i32> = cells.iter().map(|&i| (i, height(i).clamp(2 * base + 6, limit))).collect();
         // Haut des murs : médiane le long du bord, pour des façades bien droites.
         let straight = |r: i32, of: &HashMap<usize, i32>| -> HashMap<usize, i32> {
             let level = |i: usize| {
@@ -313,7 +335,23 @@ impl Town<'_> {
             }
         }
         let readings = fronts.iter().map(|f| self.read(f, &eave)).collect();
-        Some(Shell { edge, raw, eave, base, usual, unique, fronts, readings })
+        // Dôme et clocher ne sont pas faits de pans : leurs hauteurs restent celles du LiDAR.
+        let mut pans = HashMap::new();
+        if !unique {
+            let inner: Vec<usize> = cells.iter().copied().filter(|i| !edge.contains(i)).collect();
+            let seen: Vec<usize> = inner.iter().copied().filter(|&i| self.surface[i].is_some()).collect();
+            let points: Vec<([i32; 2], f64)> =
+                seen.iter().map(|&i| (self.place(i), self.surface[i].unwrap() + self.y_offset as f64 + 0.5)).collect();
+            let mut long: Vec<&Front> = fronts.iter().filter(|f| f.cells.len() >= 6).collect();
+            long.sort_by_key(|f| std::cmp::Reverse(f.cells.len()));
+            let axes: Vec<f64> =
+                long.iter().take(6).map(|f| (f.ends[1][1] - f.ends[0][1]).atan2(f.ends[1][0] - f.ends[0][0])).collect();
+            for (&i, (h, pan, slope)) in seen.iter().zip(crate::roof::flatten(&points, &axes)) {
+                raw.insert(i, ((2. * h).round() as i32).clamp(2 * base + 6, limit));
+                pans.insert(i, (pan, slope));
+            }
+        }
+        Some(Shell { edge, raw, eave, pans, base, usual, unique, fronts, readings })
     }
 
     /// Lecture d'une façade sur la meilleure photo qui la voit.
@@ -498,7 +536,7 @@ impl Town<'_> {
         site: &mut Site,
         tops: &mut [Option<i32>],
     ) {
-        let Shell { edge, raw, eave, base, usual, unique, fronts, readings } = shell;
+        let Shell { edge, raw, eave, pans, base, usual, unique, fronts, readings } = shell;
         let (base, usual, unique) = (*base, *usual, *unique);
         let mine = |i: usize| self.own[i] == id;
         let ground = |i: usize| self.columns[i].map_or(0, |c| c.water.unwrap_or(c.ground));
@@ -617,11 +655,52 @@ impl Town<'_> {
         // Tuile et ardoise couvrent tout le toit ; seul le zinc, gris et clair, se pose sur un brisis d'ardoise.
         let zinc = cover[1].hypot(cover[2]) < 3. && cover[0] > 50.;
         let mansard = !unique && zinc && above && 10 * steep.len() >= inner.len() && flat.len() >= 12;
-        let tiles = tones(smooth, cover, 4., 3);
+        let material = plot.props.and_then(|p| p["materiaux_de_la_toiture"].as_str()).unwrap_or("");
+        let clay = |c: Lab, slope: f64| is_clay(c, material, slope);
+        let baked = clay(cover, 0.);
+        let tiles =
+            if baked { closest(smooth, terracotta(cover)).into_iter().collect() } else { tones(smooth, cover, 4., 3) };
         let slabs: Vec<&Block> = tiles.iter().filter_map(|t| closest(&self.catalog.slabs, t.color)).collect();
+        // Une matière par pan : celle du bâtiment, sauf si la photo en montre franchement une autre.
+        let mut groups: HashMap<usize, (f64, Vec<usize>)> = HashMap::new();
+        for &i in &inner {
+            if let Some(&(p, slope)) = pans.get(&i) {
+                groups.entry(p).or_insert((slope, Vec::new())).1.push(i);
+            }
+        }
+        let mut groups: Vec<(usize, (f64, Vec<usize>))> = groups.into_iter().filter(|g| g.1.1.len() >= 12).collect();
+        groups.sort_by_key(|(p, (_, part))| (std::cmp::Reverse(part.len()), *p));
+        let mut known: Vec<(Lab, bool, &Block)> = tiles.first().map(|t| (cover, baked, *t)).into_iter().collect();
+        let mut covers: HashMap<usize, &Block> = HashMap::new();
+        for (p, (slope, part)) in &groups {
+            let Some(own) = typical(part) else { continue };
+            // Un pan à l'ombre est plus sombre, pas d'une autre matière ; entre deux terrasses, la clarté compte.
+            let own_clay = clay(own, *slope);
+            let same = |c: &Lab, clay: bool| {
+                let hue = (own[1] - c[1]).hypot(own[2] - c[2]);
+                clay == own_clay && hue < 4.5 && (*slope > 0.15 || (own[0] - c[0]).abs() < 14.)
+            };
+            let skin = known.iter().find(|k| same(&k.0, k.1)).map(|k| k.2).or_else(|| {
+                let new = closest(smooth, if own_clay { terracotta(own) } else { own })?;
+                known.push((own, own_clay, new));
+                Some(new)
+            });
+            covers.extend(skin.map(|s| (*p, s)));
+        }
         let slate = tones(smooth, palette::from_srgb(SLATE), 3., 3);
         let slate_slab = closest(&self.catalog.slabs, palette::from_srgb(SLATE));
         if std::env::var_os("TERRAGEN_FACADES").is_some() {
+            let mut off: Vec<i32> = inner
+                .iter()
+                .filter_map(|&i| {
+                    Some((10. * (self.surface[i]? + self.y_offset as f64 + 0.5) - 5. * raw[&i] as f64) as i32)
+                })
+                .map(i32::abs)
+                .collect();
+            off.sort_unstable();
+            let at = |q: usize| off.get(off.len() * q / 100).copied().unwrap_or(0) as f64 / 10.;
+            let count = pans.values().map(|p| p.0).collect::<HashSet<_>>().len();
+            println!("PANS {id} {count} pour {} écart {} {} {}", inner.len(), at(50), at(90), at(97));
             println!("TOIT {id} mansart {mansard} raide {} plat {} {cover:.1?}", steep.len(), flat.len());
         }
 
@@ -655,7 +734,8 @@ impl Town<'_> {
             let skin = match (sheer, dark) {
                 (true, _) => light,
                 (_, true) => slate[(full - eave_near(i)).clamp(0, slate.len() as i32 - 1) as usize],
-                _ => tiles[shade(tiles.len())],
+                _ if unique => tiles[shade(tiles.len())],
+                _ => pans.get(&i).and_then(|p| covers.get(&p.0)).copied().unwrap_or(tiles[0]),
             };
             for y in bottom..=full {
                 site.put(y, i, &skin.state);
@@ -663,6 +743,7 @@ impl Town<'_> {
             if t % 2 != 0 && !slabs.is_empty() {
                 let own = closest(&self.catalog.slabs, light.color).filter(|_| sheer);
                 let own = own.or(slate_slab.filter(|_| dark));
+                let own = own.or_else(|| closest(&self.catalog.slabs, skin.color).filter(|_| !unique));
                 let slab = &own.unwrap_or(slabs[shade(slabs.len())]).state;
                 site.put(full + 1, i, &format!("{slab}[type=bottom,waterlogged=false]"));
             }
@@ -1308,6 +1389,16 @@ mod tests {
         // Deux corps de bâtiment de hauteurs différentes gardent chacun la leur.
         v = [vec![40; 15], vec![30; 15]].concat();
         assert_eq!(level(&v, 24), v);
+    }
+
+    #[test]
+    fn clay_needs_red_and_a_likely_roof() {
+        // Toulouse, tuiles délavées ; Saint-Malo, ardoise ; terrasse claire à Nice.
+        assert!(is_clay([60.8, 4.3, 3.0], "10", 0.));
+        assert!(is_clay([58., 1.5, 1.0], "10", 0.4));
+        assert!(!is_clay([55.6, -0.4, -1.4], "20", 0.8));
+        assert!(!is_clay([73.6, 2.0, 1.7], "10", 0.));
+        assert!(!is_clay([60., 2.0, 1.7], "", 0.));
     }
 
     #[test]
