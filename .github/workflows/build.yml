@@ -26,13 +26,13 @@ jobs:
   test:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Version de Rust
         id: rust
         run: echo "version=$(rustc -V | cut -d' ' -f2)" >> "$GITHUB_OUTPUT"
 
-      - uses: actions/cache@v4
+      - uses: actions/cache@v5
         with:
           path: |
             ~/.cargo/registry/index
@@ -42,6 +42,8 @@ jobs:
           restore-keys: dev-${{ steps.rust.outputs.version }}-
 
       - name: Tests
+        # `bash` explicite : active pipefail, sinon `tee` masque l'échec de cargo.
+        shell: bash
         run: |
           status=0
           cargo test --workspace --message-format=short 2>&1 | tee test.log || status=$?

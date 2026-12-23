@@ -219,7 +219,7 @@ impl Forest<'_> {
         order.sort_by(|a, b| seeds[*b].height.total_cmp(&seeds[*a].height));
         let mut planted: Vec<Planted> = Vec::new();
         let mut feet = Buckets::default();
-        let (mut sizes, mut widest) = (Vec::new(), 0f64);
+        let (mut sizes, mut widest) = (Vec::<f64>::new(), 0f64);
         for k in order {
             let s = &seeds[k];
             let radius = (area[k] / std::f64::consts::PI).sqrt().max(0.15 * s.height).max(1.5);
