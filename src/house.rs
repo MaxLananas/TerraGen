@@ -17,6 +17,8 @@ const DARK: &str = "minecraft:black_concrete";
 const NONE: u32 = u32::MAX;
 /// Ardoise : la photo aérienne voit trop mal un pan raide pour en lire la teinte.
 const SLATE: [u8; 3] = [78, 79, 84];
+/// Devanture dont aucune photo ne donne la couleur.
+const COUNTER: [u8; 3] = [58, 56, 56];
 /// Nord, est, sud, ouest.
 const NAMES: [&str; 4] = ["north", "east", "south", "west"];
 const STEPS: [[i32; 2]; 4] = [[0, -1], [1, 0], [0, 1], [-1, 0]];
@@ -43,6 +45,8 @@ pub struct Town<'a> {
     pub own: &'a [u32],
     /// Voie publique, où donnent les portes et les belles façades.
     pub street: &'a [bool],
+    /// Commerces d'OpenStreetMap, en blocs.
+    pub shops: &'a [[f64; 2]],
     pub photo: &'a (dyn Fn(usize) -> Option<Lab> + Sync),
     pub catalog: &'a Catalog,
     pub album: Option<&'a Album>,
@@ -201,6 +205,7 @@ impl Town<'_> {
             .collect();
         let faces: Vec<Block> = smooth.iter().chain(self.catalog.sides.iter().filter(calm)).cloned().collect();
         let colors = self.colors(plots, &shells, &members);
+        let shops = self.counters(&shells);
         for (id, shell) in shells.iter().enumerate() {
             if let Some(shell) = shell {
                 let color = colors[id];
@@ -211,6 +216,7 @@ impl Town<'_> {
                     &members[id],
                     &looks,
                     color,
+                    &shops[id],
                     [&smooth, &faces],
                     &mut site,
                     &mut tops,
@@ -487,6 +493,7 @@ impl Town<'_> {
         cells: &[usize],
         looks: &[Look],
         color: Lab,
+        shops: &[(usize, i32)],
         [smooth, faces]: [&[Block]; 2],
         site: &mut Site,
         tops: &mut [Option<i32>],
@@ -709,6 +716,9 @@ impl Town<'_> {
                     (main == Some(k) && !any).then(|| ["dark_oak", "spruce", "oak"][(3. * luck(4)) as usize % 3]);
                 around.imitate(front, look, storeys, &floor, door, i32::MAX, pillar, site);
             }
+            let mine: Vec<i32> = shops.iter().filter(|s| s.0 == k).map(|s| s.1).collect();
+            let paint = readings[k].as_ref().filter(|r| r.legible).map_or(&[][..], |r| &r.paint);
+            around.shopfronts(front, &mine, paint, floor(1), site);
             if front.street && storeys >= 3 {
                 around.cornice(front, stairs, site);
             }
@@ -718,6 +728,36 @@ impl Town<'_> {
                 around.dormers(front, look, &light.state, roof, &top, site);
             }
         }
+    }
+
+    /// Façade et colonne de chaque commerce, par bâtiment : celui où il se trouve, sinon le plus proche.
+    fn counters(&self, shells: &[Option<Shell>]) -> Vec<Vec<(usize, i32)>> {
+        let mut out = vec![Vec::new(); shells.len()];
+        for &p in self.shops {
+            let at = p.map(|v| v.floor() as i32);
+            let home = self.index(at).map(|i| self.own[i]).filter(|&o| o != NONE);
+            let ids: HashSet<u32> = match home {
+                Some(id) => [id].into(),
+                None => crate::build::around(at, 4)
+                    .filter_map(|c| self.index(c))
+                    .map(|i| self.own[i])
+                    .filter(|&o| o != NONE)
+                    .collect(),
+            };
+            let far = |c: &[i32; 2]| (c[0] - at[0]).pow(2) + (c[1] - at[1]).pow(2);
+            let best = ids
+                .iter()
+                .filter_map(|&id| Some((id as usize, shells[id as usize].as_ref()?)))
+                .flat_map(|(id, s)| s.fronts.iter().enumerate().map(move |(k, f)| (id, k, f)))
+                .filter(|(_, _, f)| f.street)
+                .flat_map(|(id, k, f)| f.cells.iter().enumerate().map(move |(u, c)| (far(c), id, k, u as i32)))
+                .min();
+            if let Some((_, id, k, u)) = best.filter(|b| b.0 < 20 * 20) {
+                out[id].push((k, u));
+            }
+        }
+        out.iter_mut().for_each(|v| v.sort_unstable());
+        out
     }
 
     /// Souches de cheminées : petites bosses étroites que le LiDAR voit dépasser du toit, avec leur hauteur.
@@ -953,14 +993,6 @@ impl Around<'_> {
 
     /// Façade photographiée : chaque ouverture à sa place, celles d'un même étage au même niveau.
     fn copy(&self, front: &Front, reading: &Reading, pillar: &Block, site: &mut Site) {
-        for &(u, y, color) in &reading.paint {
-            let i = self.town.index(front.cells[u]).unwrap();
-            if let Some(block) = closest(self.smooth, color).filter(|_| y < self.eave(front, u as i32)) {
-                if y > self.ground(front, u as i32) - 1 {
-                    site.put(y, i, &block.state);
-                }
-            }
-        }
         if std::env::var_os("TERRAGEN_FACADES").is_some() {
             let c = front.cells[front.cells.len() / 2];
             let g = to_geo(step(c, STEPS[front.out], 1)[0] as f64 + 0.5, step(c, STEPS[front.out], 1)[1] as f64 + 0.5);
@@ -1058,6 +1090,69 @@ impl Around<'_> {
             let high = |i: &usize| self.town.columns[*i].is_some_and(|c| y > c.ground + 2);
             if let Some(i) = self.town.free(c).filter(high) {
                 site.put(y, i, &state);
+            }
+        }
+    }
+
+    /// Devantures : vitrine entre deux montants, porte au milieu, bandeau d'enseigne au-dessus.
+    fn shopfronts(&self, front: &Front, shops: &[i32], paint: &[(usize, i32, Lab)], next: i32, site: &mut Site) {
+        let n = front.cells.len() as i32;
+        // Une devanture vue sur la photo compte aussi, même si la carte ne connaît pas le commerce.
+        let mut shops = shops.to_vec();
+        let mut columns: Vec<i32> = paint.iter().map(|p| p.0 as i32).collect();
+        columns.sort_unstable();
+        for run in columns.chunk_by(|a, b| b - a <= 1).filter(|r| r.len() >= 8 && r[r.len() - 1] - r[0] >= 3) {
+            let (a, b) = (run[0], run[run.len() - 1]);
+            let count = ((b - a + 1) / 8).max(1);
+            for u in (0..count).map(|k| a + (b - a + 1) * (2 * k + 1) / (2 * count)) {
+                if shops.iter().all(|s| (s - u).abs() > 5) {
+                    shops.push(u);
+                }
+            }
+        }
+        shops.sort_unstable();
+        // Deux points presque au même endroit : le même local.
+        let mut at: Vec<i32> = Vec::new();
+        for u in shops {
+            if at.last().is_none_or(|l| u - l >= 4) {
+                at.push(u);
+            }
+        }
+        for (k, &u) in at.iter().enumerate() {
+            let from = if k > 0 { (at[k - 1] + u) / 2 + 1 } else { 0 }.max(u - 4);
+            let to = at.get(k + 1).map_or(n - 1, |v| (u + v) / 2).min(u + 4);
+            if to - from < 3 {
+                continue;
+            }
+            let near: Vec<Lab> = paint.iter().filter(|p| (from..=to).contains(&(p.0 as i32))).map(|p| p.2).collect();
+            let color = near.get(near.len() / 2).copied().unwrap_or(palette::from_srgb(COUNTER));
+            let Some(wood) = closest(self.smooth, color) else { continue };
+            let door = (from + to) / 2;
+            for v in from..=to {
+                let ground = self.ground(front, v);
+                let sign = next.clamp(ground + 3, ground + 4);
+                if front.over[v as usize] != i32::MIN || self.eave(front, v) <= sign + 1 {
+                    continue;
+                }
+                let c = front.cells[v as usize];
+                let i = self.town.index(c).unwrap();
+                let back = STEPS[(front.out + 2) % 4];
+                // Volets et appuis du rez-de-chaussée laissent la place.
+                if let Some(j) = self.town.free(step(c, STEPS[front.out], 1)) {
+                    (ground + 1..=sign).for_each(|y| {
+                        site.blocks.remove(&(y, j));
+                    });
+                }
+                for y in ground + 1..=sign {
+                    let frame = y == sign || v == from || v == to;
+                    site.put(y, i, if frame { &wood.state } else { "minecraft:gray_stained_glass" });
+                    if !frame {
+                        self.darken(site, step(c, back, 1), y);
+                    }
+                }
+                if v == door {
+                    self.door(site, front, v, "dark_oak", ground);
+                }
             }
         }
     }

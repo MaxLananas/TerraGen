@@ -69,6 +69,8 @@ pub struct Paint {
     pub photo: Option<ign::Picture>,
     /// Rue, trottoir ou chemin public.
     pub street: Vec<bool>,
+    /// Commerces, en blocs.
+    pub shops: Vec<[f64; 2]>,
     pub warnings: Vec<String>,
 }
 
@@ -172,6 +174,8 @@ struct Map {
     walls: Vec<Vec<[f64; 2]>>,
     trees: Vec<Known>,
     crossings: Vec<[f64; 2]>,
+    /// Commerces sur rue.
+    shops: Vec<[f64; 2]>,
     lawns: Vec<build::Rings>,
     /// Bandes d'herbe trop étroites pour la carte du sol.
     strips: Vec<build::Rings>,
@@ -186,6 +190,13 @@ fn maps(b: Bounds) -> Map {
         let bbox = format!("({:.6},{:.6},{:.6},{:.6})", b.lat0, b.lon0, b.lat1, b.lon1);
         format!(
             "[out:json][timeout:20];(way[\"highway\"]{bbox};way[\"area:highway\"]{bbox};way[\"barrier\"=\"retaining_wall\"]{bbox};way[\"amenity\"=\"parking\"]{bbox};node[\"natural\"=\"tree\"]{bbox};node[\"highway\"=\"crossing\"]{bbox};way[\"landuse\"~\"^(grass|forest|meadow|flowerbed|village_green)$\"]{bbox};way[\"natural\"~\"^(wood|scrub|grassland)$\"]{bbox};way[\"leisure\"=\"garden\"]{bbox};way[\"railway\"~\"^(rail|light_rail|narrow_gauge|funicular|tram)$\"]{bbox};);out tags geom;"
+        )
+    };
+    // À part : le serveur est souvent saturé, et un échec ici ne doit coûter que les vitrines.
+    let trade = |b: Bounds| {
+        let bbox = format!("({:.6},{:.6},{:.6},{:.6})", b.lat0, b.lon0, b.lat1, b.lon1);
+        format!(
+            "[out:json][timeout:20];(node[\"shop\"]{bbox};node[\"amenity\"~\"^(restaurant|cafe|bar|pub|fast_food|ice_cream|bank|pharmacy)$\"]{bbox};);out;"
         )
     };
     let parse = |e: &Value| -> Option<Way> {
@@ -237,13 +248,24 @@ fn maps(b: Bounds) -> Map {
             planned: false,
         })
     };
-    let (supports, answer, plan) = std::thread::scope(|s| {
+    let (supports, answer, shops, plan) = std::thread::scope(|s| {
         let supports = s.spawn(|| ign::buildings("BDTOPO_V3:construction_lineaire", b).unwrap_or_default());
         let plan = s.spawn(|| street::paris(b));
+        let shops = s.spawn(|| ign::openstreetmap_tiles(b, &trade));
         let answer = ign::openstreetmap_tiles(b, &query);
-        (supports.join().unwrap(), answer, plan.join().unwrap())
+        (supports.join().unwrap(), answer, shops.join().unwrap(), plan.join().unwrap())
     });
     let mut warnings = Vec::new();
+    if shops.is_err() {
+        warnings.push("OpenStreetMap ne donne pas les commerces : rez-de-chaussée sans vitrines.".to_string());
+    }
+    let shop = |e: &Value| {
+        // À l'étage ou en sous-sol, pas de vitrine sur la rue.
+        let level = e["tags"]["level"].as_str().unwrap_or("0");
+        level.split(';').any(|l| l == "0").then(|| from_geo(e["lon"].as_f64()?, e["lat"].as_f64()?)).flatten()
+    };
+    let shops: Vec<[f64; 2]> =
+        shops.iter().flat_map(|v| v["elements"].as_array().into_iter().flatten()).filter_map(shop).collect();
     let plan = match plan {
         Some(Err(_)) => {
             warnings.push("Le plan de voirie de Paris ne répond pas : bords de trottoir estimés.".to_string());
@@ -299,6 +321,7 @@ fn maps(b: Bounds) -> Map {
             walls,
             trees: trees.collect(),
             crossings: crossings.collect(),
+            shops,
             strips: all()
                 .filter(|e| e["tags"]["landuse"] == "grass" && e["type"] == "way")
                 .map(outline)
@@ -335,7 +358,17 @@ fn maps(b: Bounds) -> Map {
         })
     });
     warnings.push("OpenStreetMap ne répond pas : routes prises dans la BD TOPO, sans leur revêtement.".into());
-    Map { ways: ways.collect(), walls, trees: vec![], crossings: vec![], lawns: vec![], strips: vec![], plan, warnings }
+    Map {
+        ways: ways.collect(),
+        walls,
+        trees: vec![],
+        crossings: vec![],
+        shops,
+        lawns: vec![],
+        strips: vec![],
+        plan,
+        warnings,
+    }
 }
 
 /// Classe CoSIA la plus proche de la couleur de légende.
@@ -629,7 +662,7 @@ pub fn paint(site: &Site, catalog: &Catalog, report: Report) -> Result<Paint> {
         (photo.join().unwrap(), cosia.join().unwrap(), ways.join().unwrap())
     });
     let (photo, cosia) = (photo?, cosia?);
-    let Map { mut ways, walls, trees: inventory, crossings, lawns, strips, plan, mut warnings } = map;
+    let Map { mut ways, walls, trees: inventory, crossings, shops, lawns, strips, plan, mut warnings } = map;
 
     // Blocs par mètre : la projection BTE agrandit l'horizontale.
     let scale = {
@@ -818,7 +851,10 @@ pub fn paint(site: &Site, catalog: &Catalog, report: Report) -> Result<Paint> {
     let free = |i: usize| {
         matches!(kind[i].0, Role::Road | Role::Walk) && !sides.wall[i] && !sides.rail[i] && level[i] - sides.low[i] < 2
     };
-    let marks = street::marks(site, &field, &quarters, &ways, &crossings, &level, scale, &free);
+    let geo = |p: [f64; 2]| crate::projection::to_geo(p[0], p[1]);
+    let light = |g: [f64; 2]| photo.sample(g[0], g[1]).map(|c| palette::from_srgb(c)[0]);
+    let lines = street::lines(site, &quarters, &ways, scale, &geo, &light);
+    let marks = street::marks(site, &field, &quarters, &ways, &crossings, &lines, &level, scale, &free);
 
     let path =
         |i: usize| matches!(kind[i].0, Role::Path | Role::Paved) && !sides.wall[i] && !sides.rail[i] && !site.built[i];
@@ -987,6 +1023,19 @@ pub fn paint(site: &Site, catalog: &Catalog, report: Report) -> Result<Paint> {
         // Vu d'avion, le voile de l'air éclaircit le bitume et lui donne une pointe de couleur qu'il n'a pas.
         // Une piste vraiment colorée (cyclable, bus) dépasse largement ce voile et garde sa teinte.
         let mut veil = 0.;
+        // Trottoirs et places subissent le même voile, d'autant moins qu'ils sont clairs.
+        if matches!(role, Role::Walk | Role::Paved | Role::Track) && center[1].hypot(center[2]) < 3. {
+            veil = 5. * ((85. - center[0]) / 20.).clamp(0., 1.);
+            center = [center[0], 0.5 * center[1], 0.5 * center[2]];
+            // Un pavé verdâtre se voit de loin ; un peu plus chaud passe inaperçu.
+            let grey = |b: &&Block| {
+                center[1] - b.color[1] < 0.5 && (b.color[1] - center[1]).hypot(b.color[2] - center[2]) < 1.6
+            };
+            let greys: Vec<&Block> = blocks.iter().copied().filter(grey).collect();
+            if greys.len() >= 5 {
+                blocks = greys;
+            }
+        }
         if role == Role::Road && cover == Cover::Asphalt && center[1].hypot(center[2]) < 4. {
             veil = 5.;
             center = [center[0], 0.2 * center[1], 0.2 * center[2] - 0.2];
@@ -1141,6 +1190,7 @@ pub fn paint(site: &Site, catalog: &Catalog, report: Report) -> Result<Paint> {
     (out.low, out.wall, out.rail) = (sides.low, sides.wall, sides.rail);
     out.level = level;
     out.street = kind.iter().map(|k| matches!(k.0, Role::Road | Role::Walk | Role::Path)).collect();
+    out.shops = shops;
     // Une place ou une rue piétonne est pavée sans être une chaussée : elle touche une rue, une cour fermée non.
     let mut reached: Vec<usize> = (0..n).filter(|&i| out.street[i]).collect();
     for _ in 0..60 {

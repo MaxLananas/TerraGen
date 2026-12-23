@@ -54,7 +54,8 @@ You need an internet connection, and the block textures of Minecraft Java. Terra
 |---|---|
 | **Terrain** | IGN LiDAR HD, with retaining walls, railings, and slabs to soften the steps |
 | **Ground** | colours measured on the aerial photo, cleaned of shadows, cars and trees |
-| **Streets** | kerbs and crossings drawn with stairs sunk into the ground |
+| **Streets** | kerbs and crossings drawn with stairs sunk into the ground; lane lines recognised on the aerial photo, then redrawn straight, solid or dashed |
+| **Shops** | shopfronts where OpenStreetMap or the street photos show one |
 | **Water** | real depth, banks and level |
 | **Trees** | found one by one in the LiDAR, then replaced by a model of the same type and size |
 | **Façades** | colours, windows, shutters and shopfronts read from street photos |

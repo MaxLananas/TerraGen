@@ -200,6 +200,419 @@ pub enum Mark {
     White(u8),
 }
 
+/// Pas de mesure le long et en travers d'une voie, en blocs.
+const ALONG: f64 = 0.3;
+const ACROSS: f64 = 0.2;
+
+/// Ligne peinte reconnue sur la photo : un point tous les `ALONG`, et là où elle est peinte.
+struct Line {
+    points: Vec<[f64; 2]>,
+    on: Vec<bool>,
+}
+
+impl Line {
+    fn painted(&self) -> usize {
+        self.on.iter().filter(|o| **o).count()
+    }
+
+    fn heading(&self, i: usize) -> [f64; 2] {
+        let (a, b) = (self.points[i.saturating_sub(5)], self.points[(i + 5).min(self.points.len() - 1)]);
+        let d = (b[0] - a[0]).hypot(b[1] - a[1]).max(1e-6);
+        [(b[0] - a[0]) / d, (b[1] - a[1]) / d]
+    }
+
+    /// Quarts de bloc du tracé : une rangée de blocs avance toujours d'un seul tenant, les marches sont régulières.
+    fn draw(&self) -> Vec<[i32; 2]> {
+        let mut out = Vec::new();
+        for pair in simplify(&self.points, 0.5).windows(2) {
+            let (a, b) = (self.points[pair[0]], self.points[pair[1]]);
+            let main = ((b[1] - a[1]).abs() > (b[0] - a[0]).abs()) as usize;
+            let run = b[main] - a[main];
+            if run.abs() < 1e-6 {
+                continue;
+            }
+            let (from, to) = (a[main].min(b[main]).floor() as i32, a[main].max(b[main]).ceil() as i32);
+            for c in from..to {
+                let u = (c as f64 + 0.5 - a[main]) / run;
+                let i = pair[0] as f64 + u * (pair[1] - pair[0]) as f64;
+                if !(0. ..=1.).contains(&u) || !self.on[i as usize] {
+                    continue;
+                }
+                let side = (2. * (a[1 - main] + u * (b[1 - main] - a[1 - main]))).floor() as i32;
+                for half in 0..2 {
+                    let mut q = [side; 2];
+                    q[main] = 2 * c + half;
+                    out.push(q);
+                }
+            }
+        }
+        out
+    }
+}
+
+/// Sommets à garder pour que la ligne brisée ne s'écarte pas de plus de `gap` (Douglas-Peucker).
+fn simplify(points: &[[f64; 2]], gap: f64) -> Vec<usize> {
+    let last = points.len() - 1;
+    let (mut keep, mut todo) = (vec![0, last], vec![(0, last)]);
+    while let Some((a, b)) = todo.pop() {
+        let (p, q) = (points[a], points[b]);
+        let d = (q[0] - p[0]).hypot(q[1] - p[1]).max(1e-6);
+        let off = |i: usize| {
+            let v = points[i];
+            ((v[0] - p[0]) * (q[1] - p[1]) - (v[1] - p[1]) * (q[0] - p[0])).abs() / d
+        };
+        if let Some(far) = (a + 1..b).max_by(|&i, &j| off(i).total_cmp(&off(j))).filter(|&i| off(i) > gap) {
+            keep.push(far);
+            todo.extend([(a, far), (far, b)]);
+        }
+    }
+    keep.sort_unstable();
+    keep
+}
+
+/// Chemin le mieux marqué d'un bout à l'autre de la voie : (rang, écart) à chaque pas. Un trou coûte peu, un saut cher.
+fn track(gain: &[f64], n: usize, m: usize) -> (f64, Vec<(usize, usize)>) {
+    const TURN: f64 = 0.3;
+    let mut sum = vec![0.; n * m];
+    let mut from = vec![usize::MAX; n * m];
+    let mut end = (0., 0);
+    for i in 0..n {
+        for j in 0..m {
+            let c = i * m + j;
+            if i > 0 {
+                for o in j.saturating_sub(1)..(j + 2).min(m) {
+                    let v = sum[c - m - j + o] - if o == j { 0. } else { TURN };
+                    if v > sum[c] {
+                        (sum[c], from[c]) = (v, c - m - j + o);
+                    }
+                }
+            }
+            sum[c] += gain[c];
+            if sum[c] > end.0 {
+                end = (sum[c], c);
+            }
+        }
+    }
+    let mut path = Vec::new();
+    let mut c = end.1;
+    while c != usize::MAX {
+        path.push((c / m, c % m));
+        c = from[c];
+    }
+    path.reverse();
+    (end.0, path)
+}
+
+/// Remet au propre ce que la photo montre d'une ligne : plein sans trou, ou tirets réguliers ; rien si ce n'est ni l'un
+/// ni l'autre. `metre` : pas de mesure dans un mètre.
+fn regular(seen: &[bool], metre: f64) -> Vec<bool> {
+    let n = seen.len();
+    let steps = |m: f64| ((m * metre).round() as usize).max(1);
+    let runs = |v: &[bool], value: bool| -> Vec<(usize, usize)> {
+        let mut at = 0;
+        let sizes = v.chunk_by(|a, b| a == b).map(|r| (r[0], r.len()));
+        let all = sizes.map(|(on, size)| {
+            at += size;
+            (on, at - size, at)
+        });
+        all.filter(|r| r.0 == value).map(|r| (r.1, r.2)).collect()
+    };
+    let fill = |v: &mut Vec<bool>, longest: usize| {
+        for (a, b) in runs(v, false) {
+            if a > 0 && b < n && b - a <= longest {
+                v[a..b].fill(true);
+            }
+        }
+    };
+    let mut close = seen.to_vec();
+    fill(&mut close, steps(0.7));
+    // Plein : presque tout est peint sur douze mètres. Les tirets les plus serrés n'en couvrent que les deux tiers.
+    let mut out = vec![false; n];
+    let window = steps(12.).min(n);
+    let mut count = close[..window].iter().filter(|s| **s).count();
+    for a in 0..=n - window {
+        if a > 0 {
+            count = count + close[a + window - 1] as usize - close[a - 1] as usize;
+        }
+        if count as f64 >= 0.84 * window as f64 && window >= steps(8.) {
+            out[a..a + window].fill(true);
+        }
+    }
+    for (a, b) in runs(&close, true) {
+        if b - a >= steps(7.) {
+            out[a..b].fill(true);
+        }
+    }
+    // Le bout de la ligne est là où on cesse de la voir.
+    for (a, b) in runs(&out.clone(), true) {
+        let first = close[a..b].iter().position(|s| *s).unwrap_or(0);
+        let last = close[a..b].iter().rposition(|s| *s).unwrap_or(0);
+        out[a..a + first].fill(false);
+        out[a + last + 1..b].fill(false);
+    }
+    // Une voiture ou une ombre cache un morceau de ligne pleine.
+    fill(&mut out, steps(5.));
+    let mut dashed = Vec::new();
+    // Tirets serrés : la photo comble presque leurs intervalles, mais les creux qui restent tombent en rythme.
+    for (a, b) in runs(&out.clone(), true) {
+        let count = ((b - a) as f64 / steps(40.) as f64).ceil() as usize;
+        let parts: Vec<_> = (0..count).map(|k| (a + (b - a) * k / count, a + (b - a) * (k + 1) / count)).collect();
+        let found: Vec<_> = parts
+            .iter()
+            .map(|&(a, b)| {
+                let holes = seen[a..b].iter().filter(|s| !**s).count();
+                (20 * holes > b - a).then(|| dashes(&seen[a..b], metre, 5.5)).flatten()
+            })
+            .collect();
+        if 2 * found.iter().flatten().count() <= count {
+            continue;
+        }
+        let Some(usual) = found.iter().flatten().next().copied() else { continue };
+        for (&(a, b), (dash, period, phase)) in parts.iter().zip(found.iter().map(|f| f.unwrap_or(usual))) {
+            for (i, o) in out[a..b].iter_mut().enumerate() {
+                *o = (i as f64 + phase).rem_euclid(period) < dash;
+            }
+        }
+        dashed.push((a, b));
+    }
+    for (a, b) in runs(&out, false) {
+        if dashed.iter().any(|d| d.0 <= a && b <= d.1) {
+            continue;
+        }
+        let count = ((b - a) as f64 / steps(40.) as f64).ceil() as usize;
+        for k in 0..count {
+            let (a, b) = (a + (b - a) * k / count, a + (b - a) * (k + 1) / count);
+            let (Some(first), Some(last)) = (close[a..b].iter().position(|s| *s), close[a..b].iter().rposition(|s| *s))
+            else {
+                continue;
+            };
+            let part = &close[a + first..=a + last];
+            if let Some((dash, period, phase)) = dashes(part, metre, 13.5) {
+                for (i, o) in out[a + first..=a + last].iter_mut().enumerate() {
+                    *o = (i as f64 + phase).rem_euclid(period) < dash;
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Longueur, période et départ des tirets qui expliquent le mieux ce qu'on voit, s'ils l'expliquent assez.
+fn dashes(seen: &[bool], metre: f64, longest: f64) -> Option<(f64, f64, f64)> {
+    let on = seen.iter().filter(|s| **s).count() as f64;
+    let off = seen.len() as f64 - on;
+    // Un tiret fait trois mètres en France ; seul l'intervalle change.
+    const DASH: f64 = 3.;
+    let mut best = (0.55, None);
+    let long = DASH * metre;
+    for tenth in 40..=(10. * longest) as usize {
+        let period = tenth as f64 / 10. * metre;
+        // Il faut au moins deux tirets et demi pour parler de rythme.
+        if (seen.len() as f64) < 2. * period + 0.5 * long {
+            break;
+        }
+        let mut phase = 0.;
+        while phase < period {
+            let (mut hit, mut miss) = (0., 0.);
+            for (i, s) in seen.iter().enumerate() {
+                if (i as f64 + phase).rem_euclid(period) < long {
+                    *(if *s { &mut hit } else { &mut miss }) += 1.;
+                }
+            }
+            let score = hit / on - miss / off.max(1.);
+            if score > best.0 {
+                best = (score, Some((long, period, phase)));
+            }
+            phase += 0.5 * metre;
+        }
+    }
+    best.1
+}
+
+/// Lignes blanches de la chaussée, là où la photo aérienne les montre : axes et files.
+/// Chaque ligne est suivie sur toute sa longueur, reconnue pleine ou en tirets, puis retracée droite.
+/// `light` : clarté de la photo à une longitude et une latitude. Renvoie les quarts peints.
+pub fn lines(
+    site: &Site,
+    quarters: &Quarters,
+    ways: &[Way],
+    scale: f64,
+    geo: &(dyn Fn([f64; 2]) -> Option<[f64; 2]> + Sync),
+    light: &(dyn Fn([f64; 2]) -> Option<f64> + Sync),
+) -> Vec<usize> {
+    let roads: Vec<&Way> = ways.iter().filter(|w| w.car && !w.area && w.half >= 2.2).collect();
+    let found = crate::par::each(roads.len(), &|k| {
+        let way = roads[k];
+        let length: f64 = way.points.windows(2).map(|p| (p[1][0] - p[0][0]).hypot(p[1][1] - p[0][1])).sum();
+        let (n, side) = ((length / ALONG) as usize, ((way.half - 0.8) / ACROSS) as i32);
+        let m = (2 * side + 1).max(0) as usize;
+        if n < 20 || m < 5 {
+            return Vec::new();
+        }
+        // Une ligne de mesure en travers de la voie, tous les 30 cm, avec de quoi regarder de chaque côté.
+        let apart = (0.5 * scale / ACROSS).round().max(1.) as usize;
+        let edge = (1. / ACROSS) as usize;
+        let pad = apart.max(edge);
+        let wide = m + 2 * pad;
+        let mut cells: Vec<Option<usize>> = Vec::with_capacity(n * wide);
+        let mut lights: Vec<Option<f64>> = Vec::with_capacity(n * wide);
+        let frame = |i: usize| {
+            let s = i as f64 * ALONG;
+            let (p, a, b) = (point(way, s), point(way, (s - 1.).max(0.)), point(way, (s + 1.).min(length)));
+            let d = (b[0] - a[0]).hypot(b[1] - a[1]).max(1e-6);
+            (p, [-(b[1] - a[1]) / d, (b[0] - a[0]) / d])
+        };
+        for i in 0..n {
+            let (p, out) = frame(i);
+            let far = pad as f64 + side as f64;
+            let spot = |t: f64| [p[0] + out[0] * t, p[1] + out[1] * t];
+            // Sur quelques mètres la projection est droite : ses deux bouts suffisent.
+            let ends = geo(spot(-far * ACROSS)).zip(geo(spot(far * ACROSS)));
+            for j in 0..wide {
+                let q = quarters
+                    .index(site, spot((j as f64 - far) * ACROSS).map(|v| (2. * v).floor() as i32))
+                    .filter(|&q| quarters.zone[q] == Zone::Road);
+                let k = j as f64 / (wide - 1) as f64;
+                let at = |(a, b): ([f64; 2], [f64; 2])| light([a[0] + (b[0] - a[0]) * k, a[1] + (b[1] - a[1]) * k]);
+                lights.push(q.and(ends).and_then(at));
+                cells.push(q);
+            }
+        }
+        // Un trait est plus clair que ce qui le borde des deux côtés, à un demi-mètre.
+        let stripe = |i: usize, j: usize| {
+            let c = i * wide + pad + j;
+            // Pas contre la bordure, dont le granit est clair aussi.
+            let clear = cells[c - edge].is_some() && cells[c + edge].is_some();
+            match (clear, lights[c], lights[c - apart], lights[c + apart]) {
+                (true, Some(c), Some(l), Some(r)) => (c - l.max(r)).clamp(-6., 10.),
+                _ => -6.,
+            }
+        };
+        // Lissé sur trois mètres dans le sens de la rue : un reflet ou un toit de voiture ne tient pas la distance.
+        let half = (1.5 * scale / ALONG) as usize;
+        let mut score = vec![0.; n * m];
+        for j in 0..m {
+            let mut total = vec![0.; n + 1];
+            (0..n).for_each(|i| total[i + 1] = total[i] + stripe(i, j));
+            for i in 0..n {
+                let (from, to) = (i.saturating_sub(half), (i + half + 1).min(n));
+                score[i * m + j] = (total[to] - total[from]) / (to - from) as f64;
+            }
+        }
+        let mut gain: Vec<f64> = score.iter().map(|s| ((s - 1.4) / 2.).clamp(-0.12, 1.)).collect();
+        let metre = scale / ALONG;
+        let mut out = Vec::new();
+        for _ in 0..12 {
+            let (total, path) = track(&gain, n, m);
+            if total < 6. * metre * 0.4 {
+                break;
+            }
+            let weight: Vec<f64> = path.iter().map(|&(i, j)| gain[i * m + j].max(0.) + 1e-3).collect();
+            let force: Vec<f64> = path
+                .iter()
+                .map(|&(i, j)| {
+                    let row = i.saturating_sub(1)..(i + 2).min(n);
+                    let mean = |j: usize| row.clone().map(|i| stripe(i, j)).sum::<f64>() / row.len() as f64;
+                    (j.saturating_sub(1)..(j + 2).min(m)).map(mean).fold(f64::MIN, f64::max)
+                })
+                .collect();
+            // Le contraste d'une ligne dépend de l'ombre et de l'usure : le seuil suit ce qu'elle a de plus net autour.
+            let around = (20. * metre) as usize;
+            let seen: Vec<bool> = (0..path.len())
+                .map(|k| {
+                    let mut near = force[k.saturating_sub(around)..(k + around + 1).min(path.len())].to_vec();
+                    near.sort_unstable_by(f64::total_cmp);
+                    force[k] > (0.4 * near[near.len() * 9 / 10]).clamp(1., 2.5)
+                })
+                .collect();
+            // Droite ajustée sur six mètres de part et d'autre : le tracé ne tremble plus.
+            let reach = (6. * metre) as usize;
+            let points = (0..path.len())
+                .map(|k| {
+                    let (mut w, mut x, mut y, mut xx, mut xy) = (0., 0., 0., 0., 0.);
+                    for o in k.saturating_sub(reach)..(k + reach + 1).min(path.len()) {
+                        let (g, u, v) = (weight[o], o as f64 - k as f64, path[o].1 as f64);
+                        w += g;
+                        x += g * u;
+                        y += g * v;
+                        xx += g * u * u;
+                        xy += g * u * v;
+                    }
+                    let d = w * xx - x * x;
+                    let j = if d > 1e-6 { (y * xx - x * xy) / d } else { y / w };
+                    let j = j.clamp(path[k].1 as f64 - 3., path[k].1 as f64 + 3.);
+                    let (p, out) = frame(path[k].0);
+                    let t = (j - side as f64) * ACROSS;
+                    [p[0] + out[0] * t, p[1] + out[1] * t]
+                })
+                .collect();
+            for &(i, j) in &path {
+                for o in j.saturating_sub(5)..(j + 6).min(m) {
+                    gain[i * m + o] = -1.;
+                }
+            }
+            let line = Line { points, on: regular(&seen, metre) };
+            if std::env::var_os("TERRAGEN_FACADES").is_some() {
+                let show = |v: &[bool]| v.iter().step_by(2).map(|s| if *s { '#' } else { '.' }).collect::<String>();
+                let end = line.points[line.points.len() - 1];
+                println!("LIGNE {:.0?} {end:.0?} {total:.0}\n  {}\n  {}", line.points[0], show(&seen), show(&line.on));
+            }
+            if line.painted() as f64 >= 5. * metre {
+                out.push(line);
+            }
+        }
+        out
+    });
+    let mut found: Vec<Line> = found.into_iter().flatten().collect();
+    found.sort_by_key(|l| std::cmp::Reverse(l.painted()));
+    // Points de `b` le long desquels `a` court en parallèle, à moins de `gap`.
+    let beside = |a: &Line, b: &Line, i: usize, gap: f64| {
+        let (p, u) = (b.points[i], b.heading(i));
+        a.points.iter().enumerate().step_by(3).any(|(k, v)| {
+            (v[0] - p[0]).hypot(v[1] - p[1]) < gap && {
+                let h = a.heading(k);
+                (h[0] * u[0] + h[1] * u[1]).abs() > 0.9
+            }
+        })
+    };
+    // Deux voies voisines voient la même ligne : la mieux marquée reste.
+    // Une flèche peinte au milieu d'une file passe aussi pour un trait, à moins de deux mètres du vrai.
+    let mut kept: Vec<Line> = Vec::new();
+    for mut line in found {
+        for i in 0..line.points.len() {
+            if line.on[i] && kept.iter().any(|k| beside(k, &line, i, 2.1 * scale)) {
+                line.on[i] = false;
+            }
+        }
+        if line.painted() as f64 * ALONG >= 9. * scale {
+            kept.push(line);
+        }
+    }
+    // Au moins trois traits serrés de proche en proche : un passage piéton ou des hachures, pas des files.
+    let mut group: Vec<usize> = (0..kept.len()).collect();
+    for a in 0..kept.len() {
+        for b in 0..a {
+            let (long, short) = if kept[a].painted() > kept[b].painted() { (a, b) } else { (b, a) };
+            let on: Vec<usize> = (0..kept[short].on.len()).filter(|&i| kept[short].on[i]).step_by(5).collect();
+            let near = on.iter().filter(|&&i| beside(&kept[long], &kept[short], i, 2.4 * scale)).count();
+            if 2 * near > on.len() {
+                let (from, to) = (group[a], group[b]);
+                group.iter_mut().filter(|g| **g == from).for_each(|g| *g = to);
+            }
+        }
+    }
+    let hatched = |k: usize| group.iter().filter(|g| **g == group[k]).count() >= 3;
+    let mut out: Vec<usize> = (0..kept.len())
+        .filter(|&k| !hatched(k))
+        .flat_map(|k| kept[k].draw())
+        .filter_map(|c| quarters.index(site, c))
+        .filter(|&q| quarters.zone[q] == Zone::Road)
+        .collect();
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
 /// `level` : hauteur du sol ; `free` : bloc où l'on peut mettre un escalier.
 pub fn marks(
     site: &Site,
@@ -207,6 +620,7 @@ pub fn marks(
     quarters: &Quarters,
     ways: &[Way],
     crossings: &[[f64; 2]],
+    lines: &[usize],
     level: &[i32],
     scale: f64,
     free: &dyn Fn(usize) -> bool,
@@ -225,8 +639,9 @@ pub fn marks(
                 .any(|o| zone[o] == Zone::Walk && level[quarters.cell(o)] == level[quarters.cell(q)])
     };
     let mut white = vec![false; zone.len()];
-    // Bandes d'un demi-bloc dans le sens de la rue, une tous les blocs et demi, sur 4 m de long.
-    const PERIOD: f64 = 1.5;
+    let mut line = vec![false; zone.len()];
+    lines.iter().for_each(|&q| line[q] = true);
+    // Bandes d'un demi-bloc dans le sens de la rue, une tous les blocs et demi environ, sur 4 m de long.
     let reach = 2. * scale;
     for c in crossings {
         let roads = ways.iter().filter(|w| w.car && !w.area).map(|w| (w, nearest(w, *c)));
@@ -246,9 +661,39 @@ pub fn marks(
                 let (s, t) = (d[0] * u[0] + d[1] * u[1], d[0] * u[1] - d[1] * u[0]);
                 // Reste dans cette rue, pas dans celle d'à côté.
                 let own = t.abs() < way.half + 3.;
-                if zone[q] == Zone::Road && own && s.abs() <= reach && t.rem_euclid(PERIOD) < 0.5 {
-                    white[q] = true;
+                if zone[q] == Zone::Road && own && s.abs() <= reach + 1. {
+                    // Les lignes s'arrêtent avant le passage.
+                    line[q] = false;
+                    white[q] &= s.abs() > reach;
                 }
+            }
+        }
+        // Un rectangle tourné dans l'axe de la rue et centré entre ses bords, quel que soit le point donné par la carte.
+        let spot = |s: f64, t: f64| [c[0] + u[0] * s + u[1] * t, c[1] + u[1] * s - u[0] * t];
+        let road = |p: [f64; 2]| {
+            quarters.index(site, p.map(|v| (2. * v).floor() as i32)).is_some_and(|q| zone[q] == Zone::Road)
+        };
+        let limit = (4. * (way.half + 3.)) as i32;
+        let side = |sign: f64| {
+            let edge = |s: f64| (0..limit).take_while(|&k| road(spot(s, sign * k as f64 / 4.))).count() as f64 / 4.;
+            // Le bord médian : un angle de trottoir ne décale pas tout le passage.
+            let mut edges = [edge(-reach), edge(-reach / 2.), edge(0.), edge(reach / 2.), edge(reach)];
+            edges.sort_unstable_by(f64::total_cmp);
+            edges[2]
+        };
+        let (left, right) = (side(-1.), side(1.));
+        let (middle, width) = ((right - left) / 2., right + left);
+        // L'écart est un nombre entier de demi-blocs sur chaque rangée : les bandes se répètent à l'identique en biais.
+        let lean = u[0].abs().max(u[1].abs());
+        let period = (2. * 1.5 / lean).round() / 2. * lean;
+        let count = ((width - 0.5) / period).floor().max(0.) as i32 + 1;
+        for k in 0..count {
+            let t = middle + (k as f64 - (count - 1) as f64 / 2.) * period;
+            let stripe = Line { points: vec![spot(-reach, t), spot(reach, t)], on: vec![true; 2] };
+            let cells: Vec<usize> = stripe.draw().into_iter().filter_map(|c| quarters.index(site, c)).collect();
+            // Une bande est entière ou absente : rognée par le trottoir, elle déforme le passage.
+            if cells.iter().filter(|&&q| zone[q] == Zone::Road).count() * 5 >= cells.len() * 4 {
+                cells.into_iter().filter(|&q| zone[q] == Zone::Road).for_each(|q| white[q] = true);
             }
         }
     }
@@ -265,7 +710,7 @@ pub fn marks(
                 0b0110 => 0b0111,
                 _ => m,
             };
-            match (whole(mask(&groove)), whole(mask(&|q| white[q]))) {
+            match (whole(mask(&groove)), whole(mask(&|q| white[q] || line[q]))) {
                 (0, 0) | (15, _) => None,
                 (0, m) => Some(Mark::White(m)),
                 (m, _) => Some(Mark::Kerb(15 - m)),
@@ -484,6 +929,30 @@ mod tests {
         assert_eq!(count, [0, 2, 2, 1, 2, 1, 0, 2, 2, 0, 1, 2, 1, 2, 2, 0]);
         // Dos au nord, angle à gauche : seul le quart nord-ouest est haut.
         assert_eq!((high((0, 1)), high((0, 3)), high((1, 0))), (0b0001, 0b0111, 0b1010));
+    }
+
+    #[test]
+    fn lines_are_redrawn_clean() {
+        // Un pas par décimètre. Ligne pleine cachée trois mètres par une voiture.
+        let solid: Vec<bool> = (0..300).map(|i| !(100..130).contains(&i)).collect();
+        assert!(regular(&solid, 10.).iter().all(|o| *o));
+        // Tirets de 3 m tous les 6,5 m, dont un à moitié effacé.
+        let worn: Vec<bool> = (0..400).map(|i| i % 65 < 30 && !(130..145).contains(&i)).collect();
+        let clean = regular(&worn, 10.);
+        let sizes: Vec<usize> = clean.chunk_by(|a, b| a == b).filter(|r| r[0]).map(|r| r.len()).collect();
+        assert!(sizes[1..sizes.len() - 1].iter().all(|s| (29..=31).contains(s)), "{sizes:?}");
+        // Tirets serrés dont la photo bouche presque les vides.
+        let tight: Vec<bool> = (0..600).map(|i| i % 43 < 37).collect();
+        let gaps = regular(&tight, 10.).chunk_by(|a, b| a == b).filter(|r| !r[0]).count();
+        assert!((12..=15).contains(&gaps), "{gaps}");
+        // Quelques taches sans rythme ne font pas une ligne.
+        let spots: Vec<bool> =
+            (0..400).map(|i| [20..32, 51..60, 190..215, 233..241].iter().any(|r| r.contains(&i))).collect();
+        assert!(regular(&spots, 10.).iter().all(|o| !*o));
+        // En biais, chaque rangée porte exactement un demi-bloc.
+        let points: Vec<[f64; 2]> = (0..100).map(|i| [0.15 * i as f64, 0.26 * i as f64]).collect();
+        let cells = Line { on: vec![true; 100], points }.draw();
+        assert!((1..24).all(|z| cells.iter().filter(|c| c[1] == z).count() == 1));
     }
 
     #[test]

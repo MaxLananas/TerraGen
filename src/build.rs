@@ -465,6 +465,7 @@ pub fn build(zone: &[[f64; 2]], y_offset: i32, catalog: Option<&Catalog>, report
             surface: &surface,
             own: &own,
             street: &paint.street,
+            shops: &paint.shops,
             photo: &color,
             catalog,
         };
