@@ -487,7 +487,6 @@ impl Album {
             };
             // Surtout de l'attente : au moins de quoi occuper toutes les places que le serveur accorde.
             let workers = |q| (0..par::threads().max(8)).map(move |_| q);
-            let work = &work;
             let all: Vec<_> = queues.values().flat_map(workers).map(|q| par::spawn(s, move || work(q))).collect();
             all.into_iter().flat_map(par::join).collect()
         });
