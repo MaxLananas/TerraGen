@@ -1,7 +1,7 @@
 //! Façades lues sur les photos de rue libres de Panoramax : les vues à 360° sont recalées en comparant leur
 //! ligne de toits à celle du LiDAR, puis redressées sur chaque mur.
 
-use crate::Result;
+use crate::{Result, par};
 use crate::ign::{self, Bounds, Raster};
 use crate::palette::{Lab, from_srgb};
 use image::RgbImage;
@@ -47,6 +47,7 @@ struct Relief {
     w: usize,
     h: usize,
     data: Vec<f32>,
+    top: f64,
 }
 
 impl Relief {
@@ -54,11 +55,13 @@ impl Relief {
         let [x0, y0] = frame.flat([b.lon0, b.lat0]);
         let [x1, y1] = frame.flat([b.lon1, b.lat1]);
         let (w, h) = (((x1 - x0) / STEP) as usize, ((y1 - y0) / STEP) as usize);
-        let at = |k: usize| {
+        let at = &|k: usize| {
             let g = frame.geo([x0 + ((k % w) as f64 + 0.5) * STEP, y0 + ((k / w) as f64 + 0.5) * STEP]);
             raster.sample(g[0], g[1]).map_or(f32::NAN, |v| v as f32)
         };
-        Relief { x0, y0, w, h, data: (0..w * h).map(at).collect() }
+        let data = par::map(w * h, at);
+        let top = data.iter().fold(f32::MIN, |m, &v| m.max(v)) as f64;
+        Relief { x0, y0, w, h, data, top }
     }
 
     fn at(&self, x: f64, y: f64) -> Option<f64> {
@@ -150,7 +153,7 @@ fn search(b: Bounds, depth: usize, out: &mut HashMap<String, Value>) -> Result<(
     );
     let json: Value = serde_json::from_slice(&ign::fetch(&url)?)?;
     let found = json["features"].as_array().ok_or("réponse Panoramax illisible")?;
-    if found.len() >= PAGE && depth < 4 {
+    if found.len() >= PAGE && depth < 9 {
         let (lon, lat) = ((b.lon0 + b.lon1) / 2., (b.lat0 + b.lat1) / 2.);
         for (lon0, lon1) in [(b.lon0, lon), (lon, b.lon1)] {
             for (lat0, lat1) in [(b.lat0, lat), (lat, b.lat1)] {
@@ -191,12 +194,18 @@ fn align(seen: &[f64], at: [f64; 2], heading: f64, surface: &Relief, soil: &Reli
         let eye = soil.at(p[0], p[1])? + EYE;
         let toward = |k: usize| {
             let (sin, cos) = (k as f64 / AROUND as f64 * TAU).sin_cos();
-            let slope = (4..(REACH / STEP) as usize)
-                .filter_map(|s| {
-                    let r = s as f64 * STEP;
-                    Some((surface.at(p[0] + sin * r, p[1] + cos * r)? - eye) / r)
-                })
-                .fold(-0.1, f64::max);
+            let above = surface.top - eye;
+            let mut slope = -0.1f64;
+            for s in 4..(REACH / STEP) as usize {
+                let r = s as f64 * STEP;
+                // Plus loin, même le point le plus haut du secteur ne dépasserait plus : inutile de continuer.
+                if above / if above > 0. { r } else { REACH } <= slope {
+                    break;
+                }
+                if let Some(h) = surface.at(p[0] + sin * r, p[1] + cos * r) {
+                    slope = slope.max((h - eye) / r);
+                }
+            }
             slope.atan().to_degrees().clamp(-5., 80.)
         };
         Some((0..AROUND).map(toward).collect())
@@ -212,7 +221,18 @@ fn align(seen: &[f64], at: [f64; 2], heading: f64, surface: &Relief, soil: &Reli
                 let k = (c as i64 - AROUND as i64 / 2 + start).rem_euclid(AROUND as i64) as usize;
                 (roofs[k] - seen[c]).abs().min(12.)
             };
-            let error = (0..AROUND).map(gap).sum::<f64>() / AROUND as f64 + 0.05 * shift[0].hypot(shift[1]);
+            let penalty = 0.05 * shift[0].hypot(shift[1]);
+            let (mut sum, mut error) = (0., f64::MAX);
+            for c in 0..AROUND {
+                sum += gap(c);
+                // Les écarts ne font que s'ajouter : on abandonne dès que ce cap ne peut plus gagner.
+                if c % 32 == 31 || c == AROUND - 1 {
+                    error = sum / AROUND as f64 + penalty;
+                    if best.is_some_and(|b| error >= b.2) {
+                        break;
+                    }
+                }
+            }
             if best.is_none_or(|b| error < b.2) {
                 best = Some((p, start as f64 / 2., error));
             }
@@ -286,7 +306,7 @@ impl Album {
                 }
                 out
             };
-            let all: Vec<_> = (0..4).map(|_| s.spawn(work)).collect();
+            let all: Vec<_> = (0..par::threads().clamp(4, 8)).map(|_| s.spawn(work)).collect();
             all.into_iter().flat_map(|t| t.join().unwrap()).collect()
         });
         shots.sort_by_key(|s| s.0);
@@ -304,12 +324,19 @@ impl Album {
 
     fn image(&self, k: usize) -> Option<Arc<RgbImage>> {
         const KEPT: usize = 40;
-        let mut opened = self.opened.lock().unwrap();
-        let entry = match opened.iter().position(|o| o.0 == k) {
-            Some(i) => opened.remove(i),
+        let find = |opened: &mut Vec<(usize, Arc<RgbImage>)>| {
+            let i = opened.iter().position(|o| o.0 == k)?;
+            Some(opened.remove(i))
+        };
+        let known = find(&mut self.opened.lock().unwrap());
+        // Décodée hors du verrou : les autres fils continuent pendant ce temps.
+        let entry = match known {
+            Some(entry) => entry,
             None => (k, Arc::new(image::load_from_memory(&self.shots[k].file).ok()?.to_rgb8())),
         };
         let image = entry.1.clone();
+        let mut opened = self.opened.lock().unwrap();
+        find(&mut opened);
         opened.push(entry);
         if opened.len() > KEPT {
             opened.remove(0);
@@ -739,7 +766,7 @@ mod tests {
     #[test]
     fn recovers_a_wrong_heading() {
         let side = 700;
-        let flat = Relief { x0: -175., y0: -175., w: side, h: side, data: vec![0.; side * side] };
+        let flat = Relief { x0: -175., y0: -175., w: side, h: side, data: vec![0.; side * side], top: 0. };
         // Trois immeubles de hauteurs différentes autour de l'appareil.
         let mut data = vec![0f32; side * side];
         for (x0, y0, dx, dy, z) in [(20, 380, 300, 60, 18.), (400, 300, 80, 200, 9.), (300, 200, 90, 70, 26.)] {
@@ -747,7 +774,7 @@ mod tests {
                 (x0..x0 + dx).for_each(|x| data[y * side + x] = z);
             }
         }
-        let town = Relief { x0: -175., y0: -175., w: side, h: side, data };
+        let town = Relief { x0: -175., y0: -175., w: side, h: side, data, top: 26. };
         let roof = |k: usize| {
             let (sin, cos) = ((k as f64 / 2. - 180. + 75.).to_radians()).sin_cos();
             let slope = (4..260)

@@ -1,74 +1,62 @@
-# Builds and tests TerraGen for Windows and Linux.
-# When a release is published, the executables are attached to it.
+# Vérification rapide à chaque envoi : compile et teste sous Linux.
+# Les exécutables optimisés sont construits par release.yml.
 name: build
 
 on:
   push:
-    branches: [main]
+    branches: [main, 'arena/**']
   pull_request:
   workflow_dispatch:
-  release:
-    types: [published]
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
 
 permissions:
-  contents: write
+  contents: read
+
+env:
+  # Sans symboles de débogage, le cache est bien plus petit, donc vite restauré.
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  # rustc compare le contenu : seul ce qui a changé est recompilé.
+  CARGO_INCREMENTAL: "1"
+  # Éditions de liens plus courtes.
+  CARGO_PROFILE_DEV_STRIP: "symbols"
+  CARGO_PROFILE_TEST_STRIP: "symbols"
 
 jobs:
-  build:
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: windows-latest
-            name: windows
-          - os: ubuntu-22.04
-            name: linux
-    runs-on: ${{ matrix.os }}
+  test:
+    runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@v5
 
-      - name: Linux libraries
-        if: matrix.name == 'linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y pkg-config libx11-dev libxcursor-dev libxrandr-dev libxi-dev \
-            libxkbcommon-dev libwayland-dev libgl1-mesa-dev libudev-dev
+      - name: Version de Rust
+        id: rust
+        # Lire un fichier est instantané ; lancer `rustc` sur une machine neuve coûte plusieurs secondes.
+        run: echo "version=$(head -c 12 ~/.rustup/update-hashes/stable-* || echo stable)" >> "$GITHUB_OUTPUT"
 
-      - uses: Swatinem/rust-cache@v2
+      # La clé suit aussi ce fichier : changer les options de compilation doit refaire le cache.
+      # Pas de repli sur un ancien cache : ses artefacts s'empileraient et ralentiraient chaque restauration.
+      - uses: actions/cache@v5
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            target
+          key: test-${{ steps.rust.outputs.version }}-${{ hashFiles('Cargo.lock', '**/Cargo.toml', '.github/workflows/build.yml') }}
+
       - name: Tests
+        # `bash` explicite : active pipefail, sinon `tee` masque l'échec de cargo.
         shell: bash
         run: |
           status=0
-          cargo test --release 2>&1 | tee test.log || status=$?
+          cargo test --workspace --lib --test projection --message-format=short 2>&1 | tee test.log || status=$?
           # Les erreurs remontent en annotations, lisibles même sans les journaux complets.
           if [ "$status" -ne 0 ]; then
-            grep -E "error|panicked|FAILED|failures" test.log | head -40 | while IFS= read -r line; do
-              echo "::error::${line:0:500}"
-            done
+            grep -E "^(error|warning: unused)|: error|panicked|FAILED|^ +left|^ +right|^test .*FAILED" -A2 test.log \
+              | head -40 | while IFS= read -r line; do echo "::error::${line:0:500}"; done
           fi
+          # Preuve visible que les tests ont bien tourné.
+          awk '/^test result/ { ok += $4; ko += $6 } END { print "::notice::" ok + 0 " tests réussis, " ko + 0 " échoués" }' test.log
           exit "$status"
-
-      - name: Build and package
-        shell: bash
-        run: |
-          cargo build --release
-          mkdir dist
-          if [ "${{ matrix.name }}" = windows ]; then
-            cp target/release/terragen.exe dist/TerraGen.exe
-          else
-            tar -czf dist/TerraGen-linux-x86_64.tar.gz -C target/release terragen -C ../.. LICENSE THIRD_PARTY.md
-            ./target/release/terragen --version
-          fi
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: TerraGen-${{ matrix.name }}
-          path: dist/*
-
-      - name: Attach to the release
-        if: github.event_name == 'release'
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: gh release upload "${{ github.event.release.tag_name }}" dist/* --clobber --repo "${{ github.repository }}"

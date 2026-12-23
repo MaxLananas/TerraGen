@@ -12,7 +12,10 @@ use crate::projection::{from_geo, to_geo};
 use crate::par;
 use crate::trees::{self, Decor};
 
-const MAX_SIDE: i32 = 800;
+/// Le format `.schem` écrit largeur et longueur sur 16 bits.
+const FORMAT_SIDE: i32 = u16::MAX as i32;
+/// Au-delà, les tableaux de la zone dépasseraient la mémoire d'un ordinateur courant de très loin.
+const MAX_COLUMNS: u64 = 1 << 28;
 const NONE: u32 = u32::MAX;
 
 #[derive(Clone, Copy)]
@@ -131,6 +134,13 @@ fn median(mut v: Vec<f64>) -> Option<f64> {
     v.get(v.len() / 2).copied()
 }
 
+fn check_size(w: i64, l: i64) -> Result<()> {
+    if w.max(l) > FORMAT_SIDE as i64 || (w as u64).saturating_mul(l as u64) > MAX_COLUMNS {
+        return Err(format!("zone de {w} × {l} blocs : trop grande pour un seul .schem").into());
+    }
+    Ok(())
+}
+
 struct Grid {
     x0: i32,
     z0: i32,
@@ -164,9 +174,8 @@ pub fn build(zone: &[[f64; 2]], y_offset: i32, catalog: Option<&Catalog>, report
         points.iter().fold((f64::MAX, f64::MIN), |(lo, hi), p| (lo.min(p[k]), hi.max(p[k])))
     };
     let (sx, sz) = (range(&selection[0], 0), range(&selection[0], 1));
-    if (sx.1 - sx.0).max(sz.1 - sz.0) > MAX_SIDE as f64 {
-        return Err(format!("zone trop grande (maximum {MAX_SIDE} blocs de côté)").into());
-    }
+    // Vérifié avant tout téléchargement.
+    check_size((sx.1 - sx.0).ceil() as i64, (sz.1 - sz.0).ceil() as i64)?;
 
     let (lon, lat) = (range(zone, 0), range(zone, 1));
     let wfs = Bounds { lon0: lon.0, lat0: lat.0, lon1: lon.1, lat1: lat.1 };
@@ -197,10 +206,8 @@ pub fn build(zone: &[[f64; 2]], y_offset: i32, catalog: Option<&Catalog>, report
     let (gx, gz) = (range(&all, 0), range(&all, 1));
     let (x0, z0) = (gx.0.floor() as i32 - 2, gz.0.floor() as i32 - 2);
     let grid = Grid { x0, z0, w: gx.1.floor() as i32 + 3 - x0, l: gz.1.floor() as i32 + 3 - z0 };
-    if grid.w.max(grid.l) > 2 * MAX_SIDE {
-        return Err("un bâtiment dépasse beaucoup trop de la zone".into());
-    }
-    let size = (grid.w * grid.l) as usize;
+    check_size(grid.w as i64, grid.l as i64)?;
+    let size = grid.w as usize * grid.l as usize;
 
     // Projection de la grille de blocs : chaque colonne est indépendante.
     let projected: Vec<Option<[f64; 2]>> = par::map(size, &|i| {
@@ -375,7 +382,7 @@ pub fn build(zone: &[[f64; 2]], y_offset: i32, catalog: Option<&Catalog>, report
             .zip(&votes)
             .map(|(p, v)| Plot { rings: &shapes[p.3].rings, gutter: p.0.gutter, props: card(v) })
             .collect();
-        let photo = ign::picture("ORTHOIMAGERY.ORTHOPHOTOS", bounds, 0.2)?;
+        let photo = paint.photo.take().ok_or("photo aérienne absente")?;
         let color = |i: usize| photo.sample(geo[i][0], geo[i][1]).map(palette::from_srgb);
         // Une photo sert si un bâtiment est à portée de lecture.
         let useful = |p: [f64; 2]| {

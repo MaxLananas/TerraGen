@@ -11,6 +11,9 @@ use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+/// Surface au-delà de laquelle l'aperçu 3D risque de saturer la mémoire.
+const PREVIEW_COLUMNS: usize = 1600 * 1600;
+
 /// Limites de hauteur d'un monde sans datapack.
 const VANILLA: (i32, i32) = (-64, 319);
 const ORANGE: Color32 = Color32::from_rgb(240, 180, 90);
@@ -264,8 +267,13 @@ impl App {
             let path = paths::cache_dir().join("dernier.schem");
             let reg = minecraft::find_jar().map(|jar| registry_of(send, &registry, &jar)).transpose()?;
             let report = |step: &str, detail: &str| send(Message::Step(step.into(), detail.into()));
-            send(Message::Generated(generate(&zone, y_offset, reg.as_deref(), &path, trees, &report)?));
-            match reg {
+            let mut generated = generate(&zone, y_offset, reg.as_deref(), &path, trees, &report)?;
+            let preview = generated.size[0] * generated.size[2] <= PREVIEW_COLUMNS;
+            if !preview {
+                generated.warnings.push("Zone très grande : pas d'aperçu 3D, le .schem est complet.".into());
+            }
+            send(Message::Generated(generated));
+            match reg.filter(|_| preview) {
                 Some(reg) => show_mesh(send, &reg, &path),
                 None => Ok(()),
             }

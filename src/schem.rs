@@ -198,7 +198,8 @@ pub fn write(scene: &Scene, version: Option<i32>, out: impl Write) -> Result<()>
         }
     }
     n.tag(7, "BlockData")?;
-    n.0.write_all(&i32::try_from(data.len())?.to_be_bytes())?;
+    let bytes = i32::try_from(data.len()).map_err(|_| "zone trop grande et trop haute pour un seul .schem")?;
+    n.0.write_all(&bytes.to_be_bytes())?;
     n.0.write_all(&data)?;
     n.tag(9, "BlockEntities")?;
     n.0.write_all(&[10, 0, 0, 0, 0])?;

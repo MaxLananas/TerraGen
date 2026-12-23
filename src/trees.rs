@@ -100,6 +100,30 @@ fn kind(genus: &str, needles: bool, latitude: f64) -> Kind {
     }
 }
 
+/// Points rangés par case de 8 blocs.
+#[derive(Default)]
+struct Buckets(HashMap<[i32; 2], Vec<([i32; 2], usize)>>);
+
+impl Buckets {
+    const SIDE: i32 = 8;
+
+    fn add(&mut self, at: [i32; 2], id: usize) {
+        self.0.entry(at.map(|v| v.div_euclid(Self::SIDE))).or_default().push((at, id));
+    }
+
+    /// Tous les points à moins de `reach` de `at` (et quelques autres).
+    fn around(&self, at: [i32; 2], reach: f64) -> impl Iterator<Item = ([i32; 2], usize)> + '_ {
+        let r = reach.ceil() as i32;
+        let cells = |v: i32| (v - r).div_euclid(Self::SIDE)..=(v + r).div_euclid(Self::SIDE);
+        let xs = cells(at[0]);
+        cells(at[1])
+            .flat_map(move |z| xs.clone().map(move |x| [x, z]))
+            .filter_map(|c| self.0.get(&c))
+            .flatten()
+            .copied()
+    }
+}
+
 impl Forest<'_> {
     fn near(&self, i: usize, r: i32) -> impl Iterator<Item = (usize, f64)> + '_ {
         let c = self.site.place(self.field, i);
@@ -163,13 +187,15 @@ impl Forest<'_> {
             })
             .collect();
         tops.sort_by(|a, b| smooth[*b].total_cmp(&smooth[*a]));
+        // Arbres déjà posés, par case : on ne compare qu'aux voisins, pas à toute la zone.
+        let mut near_seeds = Buckets::default();
+        seeds.iter().for_each(|s| near_seeds.add(site.place(field, s.i), 0));
         for i in tops {
             let gap = (0.2 * smooth[i]).clamp(2.5, 6.);
-            let taken = seeds.iter().any(|s| {
-                let (a, b) = (site.place(field, i), site.place(field, s.i));
-                ((a[0] - b[0]) as f64).hypot((a[1] - b[1]) as f64) < gap
-            });
+            let a = site.place(field, i);
+            let taken = near_seeds.around(a, gap).any(|(b, _)| ((a[0] - b[0]) as f64).hypot((a[1] - b[1]) as f64) < gap);
             if !taken {
+                near_seeds.add(a, 0);
                 let around: Vec<usize> = self.near(i, 2).map(|n| n.0).filter(|&j| leafy[j]).collect();
                 let needles = around.iter().filter(|&&j| (self.needles)(j)).count() * 2 > around.len();
                 seeds.push(Seed { i, height: rise[i].max(smooth[i]), genus: String::new(), needles, known: false });
@@ -191,7 +217,9 @@ impl Forest<'_> {
 
         let mut order: Vec<usize> = (0..seeds.len()).collect();
         order.sort_by(|a, b| seeds[*b].height.total_cmp(&seeds[*a].height));
-        let mut planted: Vec<(Planted, f64)> = Vec::new();
+        let mut planted: Vec<Planted> = Vec::new();
+        let mut feet = Buckets::default();
+        let (mut sizes, mut widest) = (Vec::<f64>::new(), 0f64);
         for k in order {
             let s = &seeds[k];
             let radius = (area[k] / std::f64::consts::PI).sqrt().max(0.15 * s.height).max(1.5);
@@ -206,17 +234,19 @@ impl Forest<'_> {
             let size = self.library.trees[model].radius;
             let here = site.place(field, cell);
             let share = if s.known { 0.3 } else { 0.5 };
-            let crowded = planted.iter().any(|(p, r)| {
-                let there = site.place(field, p.cell);
+            let crowded = feet.around(here, (share * (widest + size)).max(1.5)).any(|(there, k)| {
                 let d = ((here[0] - there[0]) as f64).hypot((here[1] - there[1]) as f64);
-                d < (share * (r + size)).max(1.5)
+                d < (share * (sizes[k] + size)).max(1.5)
             });
             if !crowded {
                 let turn = (4. * hash(s.i as i64, 5, 78)) as u8 % 4;
-                planted.push((Planted { cell, model, turn, height }, size));
+                feet.add(here, sizes.len());
+                sizes.push(size);
+                widest = widest.max(size);
+                planted.push(Planted { cell, model, turn, height });
             }
         }
-        planted.into_iter().map(|p| p.0).collect()
+        planted
     }
 }
 

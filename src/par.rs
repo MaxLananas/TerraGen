@@ -1,4 +1,4 @@
-//! Parallélisation des boucles indépendantes, sans dépendance externe.
+//! Parallélisation des boucles indépendantes, sans rien d'autre que la bibliothèque standard.
 //!
 //! `map` calcule `f(i)` pour chaque `i` de `0..n` sur tous les cœurs disponibles
 //! et rend un `Vec` **dans le même ordre** que `(0..n).map(f).collect()`.
@@ -6,6 +6,7 @@
 //! change. `f` doit être indépendant de l'indice (`i` ne lit que ses propres
 //! entrées et écrit à sa propre case).
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 
 /// Nombre de fils de calcul utiles, borné par le matériel disponible.
@@ -42,6 +43,51 @@ where
     })
 }
 
+/// Comme `map`, pour des tâches peu nombreuses et de durées très inégales : chaque fil
+/// prend la suivante dès qu'il a fini.
+pub fn each<T: Send>(n: usize, f: &(dyn Fn(usize) -> T + Sync)) -> Vec<T> {
+    each_on(usize::MAX, n, f)
+}
+
+/// `each` avec au plus `limit` fils.
+pub fn each_on<T: Send>(limit: usize, n: usize, f: &(dyn Fn(usize) -> T + Sync)) -> Vec<T> {
+    let next = AtomicUsize::new(0);
+    let mut done: Vec<(usize, T)> = thread::scope(|s| {
+        let work = || {
+            let mut out = Vec::new();
+            loop {
+                let i = next.fetch_add(1, Ordering::Relaxed);
+                if i >= n {
+                    return out;
+                }
+                out.push((i, f(i)));
+            }
+        };
+        let jobs: Vec<_> = (0..threads().min(n).min(limit.max(1))).map(|_| s.spawn(work)).collect();
+        jobs.into_iter().flat_map(|j| j.join().unwrap_or_else(|e| std::panic::resume_unwind(e))).collect()
+    });
+    done.sort_by_key(|d| d.0);
+    done.into_iter().map(|d| d.1).collect()
+}
+
+/// En dessous, lancer des fils coûte plus que le calcul.
+const SMALL: usize = 1 << 14;
+
+/// Appelle `f(numéro, ligne)` sur chaque ligne de `data`, large de `width`, sur tous les cœurs.
+pub fn rows<T: Send>(data: &mut [T], width: usize, f: &(dyn Fn(usize, &mut [T]) + Sync)) {
+    let t = threads();
+    if t == 1 || data.len() < SMALL {
+        data.chunks_mut(width).enumerate().for_each(|(z, row)| f(z, row));
+        return;
+    }
+    let per = (data.len() / width).div_ceil(t);
+    thread::scope(|s| {
+        for (k, block) in data.chunks_mut(per * width).enumerate() {
+            s.spawn(move || block.chunks_mut(width).enumerate().for_each(|(z, row)| f(k * per + z, row)));
+        }
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -51,6 +97,12 @@ mod tests {
         let seq: Vec<u64> = (0..997u64).map(|i| i.wrapping_mul(i).wrapping_add(1)).collect();
         let par = map(997, &|i| (i as u64).wrapping_mul(i as u64).wrapping_add(1));
         assert_eq!(seq, par);
+    }
+
+    #[test]
+    fn chacun_dans_l_ordre() {
+        assert_eq!(each(100, &|i| i * 3), (0..100).map(|i| i * 3).collect::<Vec<_>>());
+        assert!(each(0, &|i| i).is_empty());
     }
 
     #[test]

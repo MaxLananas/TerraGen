@@ -17,6 +17,7 @@ use crate::water::{self, Hint, Water};
 use crate::{Result, build, relief};
 use serde_json::Value;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// Ce que la construction connaît déjà de la zone, une valeur par colonne.
 pub struct Site<'a> {
@@ -64,6 +65,8 @@ pub struct Paint {
     pub trees: Vec<Planted>,
     /// Terre ou herbe : des plantes peuvent y pousser.
     pub soft: Vec<bool>,
+    /// La photo aérienne déjà lue, pour les façades.
+    pub photo: Option<ign::Picture>,
     /// Rue, trottoir ou chemin public.
     pub street: Vec<bool>,
     pub warnings: Vec<String>,
@@ -133,15 +136,21 @@ pub struct Way {
 }
 
 impl Way {
-    /// Blocs du rectangle qui entoure la voie, élargi de `reach`.
+    /// Blocs proches de la voie, ligne par ligne : ceux des rectangles qui entourent chaque segment,
+    /// élargis de `reach`. Contient au moins tous les blocs dont le centre est à moins de `reach`.
     pub fn cells(&self, reach: f64) -> impl Iterator<Item = [i32; 2]> + use<> {
-        let range = |k: usize| {
-            let v = self.points.iter().map(|p| p[k]);
-            let (lo, hi) = v.fold((f64::MAX, f64::MIN), |(lo, hi), v| (lo.min(v), hi.max(v)));
-            (lo - reach) as i32 - 1..=(hi + reach) as i32 + 1
-        };
-        let (xs, zs) = (range(0), range(1));
-        zs.flat_map(move |z| xs.clone().map(move |x| [x, z]))
+        let mut cells: Vec<(i32, i32)> = Vec::new();
+        for pair in self.points.windows(2) {
+            let range = |k: usize| {
+                let (lo, hi) = (pair[0][k].min(pair[1][k]), pair[0][k].max(pair[1][k]));
+                (lo - reach) as i32 - 1..=(hi + reach) as i32 + 1
+            };
+            let xs = range(0);
+            cells.extend(range(1).flat_map(|z| xs.clone().map(move |x| (z, x))));
+        }
+        cells.sort_unstable();
+        cells.dedup();
+        cells.into_iter().map(|(z, x)| [x, z])
     }
 }
 
@@ -173,10 +182,12 @@ struct Map {
 /// Voies d'OpenStreetMap, à défaut celles de la BD TOPO.
 fn maps(b: Bounds) -> Map {
     let project = |points: Vec<[f64; 2]>| points.iter().filter_map(|p| from_geo(p[0], p[1])).collect::<Vec<_>>();
-    let bbox = format!("({:.6},{:.6},{:.6},{:.6})", b.lat0, b.lon0, b.lat1, b.lon1);
-    let query = format!(
+    let query = |b: Bounds| {
+        let bbox = format!("({:.6},{:.6},{:.6},{:.6})", b.lat0, b.lon0, b.lat1, b.lon1);
+        format!(
         "[out:json][timeout:20];(way[\"highway\"]{bbox};way[\"area:highway\"]{bbox};way[\"barrier\"=\"retaining_wall\"]{bbox};way[\"amenity\"=\"parking\"]{bbox};node[\"natural\"=\"tree\"]{bbox};node[\"highway\"=\"crossing\"]{bbox};way[\"landuse\"~\"^(grass|forest|meadow|flowerbed|village_green)$\"]{bbox};way[\"natural\"~\"^(wood|scrub|grassland)$\"]{bbox};way[\"leisure\"=\"garden\"]{bbox};way[\"railway\"~\"^(rail|light_rail|narrow_gauge|funicular|tram)$\"]{bbox};);out tags geom;"
-    );
+        )
+    };
     let parse = |e: &Value| -> Option<Way> {
         let tag = |k: &str| e["tags"][k].as_str().unwrap_or("");
         if !matches!(tag("tunnel"), "" | "no") || !matches!(tag("bridge"), "" | "no") {
@@ -229,7 +240,7 @@ fn maps(b: Bounds) -> Map {
     let (supports, answer, plan) = std::thread::scope(|s| {
         let supports = s.spawn(|| ign::buildings("BDTOPO_V3:construction_lineaire", b).unwrap_or_default());
         let plan = s.spawn(|| street::paris(b));
-        let answer = ign::openstreetmap(&query);
+        let answer = ign::openstreetmap_tiles(b, &query);
         (supports.join().unwrap(), answer, plan.join().unwrap())
     });
     let mut warnings = Vec::new();
@@ -407,6 +418,12 @@ impl Field {
 
     /// Moyenne gaussienne des seules cellules valides ; renvoie aussi le poids trouvé.
     pub fn blur(&self, value: &[f64], weight: &[f64], sigma: f64) -> (Vec<f64>, Vec<f64>) {
+        let ([mean], total) = self.blurs([value], weight, sigma);
+        (mean, total)
+    }
+
+    /// `blur` de plusieurs valeurs de même poids : celui-ci n'est étalé qu'une fois.
+    pub fn blurs<const N: usize>(&self, values: [&[f64]; N], weight: &[f64], sigma: f64) -> ([Vec<f64>; N], Vec<f64>) {
         let r = (3. * sigma).ceil() as isize;
         let kernel: Vec<f64> = (-r..=r).map(|d| (-0.5 * (d as f64 / sigma).powi(2)).exp()).collect();
         let r = r as usize;
@@ -414,53 +431,118 @@ impl Field {
         let pass = |v: &[f64], across: bool| -> Vec<f64> {
             let mut out = vec![0.; v.len()];
             if across {
-                for (i, &value) in v.iter().enumerate().filter(|(_, v)| **v != 0.) {
-                    let (x, row) = (i % self.w, i - i % self.w);
-                    let (lo, hi) = (x.saturating_sub(r), (x + r).min(self.w - 1));
-                    let kernel = &kernel[lo + r - x..];
-                    out[row + lo..=row + hi].iter_mut().zip(kernel).for_each(|(o, k)| *o += k * value);
-                }
+                par::rows(&mut out, self.w, &|z, out| {
+                    let row = &v[z * self.w..][..self.w];
+                    for (x, &value) in row.iter().enumerate().filter(|(_, v)| **v != 0.) {
+                        let (lo, hi) = (x.saturating_sub(r), (x + r).min(self.w - 1));
+                        let kernel = &kernel[lo + r - x..];
+                        out[lo..=hi].iter_mut().zip(kernel).for_each(|(o, k)| *o += k * value);
+                    }
+                });
                 return out;
             }
-            for (z, row) in v.chunks(self.w).enumerate().filter(|(_, row)| row.iter().any(|v| *v != 0.)) {
-                for to in z.saturating_sub(r)..=(z + r).min(self.l - 1) {
+            // Partie non nulle de chaque ligne.
+            let used: Vec<(usize, usize)> = v
+                .chunks(self.w)
+                .map(|row| match row.iter().position(|v| *v != 0.) {
+                    Some(a) => (a, row.iter().rposition(|v| *v != 0.).map_or(a, |b| b + 1)),
+                    None => (0, 0),
+                })
+                .collect();
+            par::rows(&mut out, self.w, &|to, out| {
+                for z in to.saturating_sub(r)..=(to + r).min(self.l - 1) {
+                    let (a, b) = used[z];
                     let k = kernel[to + r - z];
-                    out[to * self.w..][..self.w].iter_mut().zip(row).for_each(|(o, v)| *o += k * v);
+                    out[a..b].iter_mut().zip(&v[z * self.w..][a..b]).for_each(|(o, v)| *o += k * v);
                 }
-            }
+            });
             out
         };
-        let product: Vec<f64> = value.iter().zip(weight).map(|(v, w)| if *w > 0. { v * w } else { 0. }).collect();
-        let (sum, total) = (pass(&pass(&product, true), false), pass(&pass(weight, true), false));
-        (sum.iter().zip(&total).map(|(s, t)| if *t > 1e-9 { s / t } else { f64::NAN }).collect(), total)
+        let spread = |v: &[f64]| pass(&pass(v, true), false);
+        let total = spread(weight);
+        let means = values.map(|value| {
+            let product: Vec<f64> = value.iter().zip(weight).map(|(v, w)| if *w > 0. { v * w } else { 0. }).collect();
+            let sum = spread(&product);
+            sum.iter().zip(&total).map(|(s, t)| if *t > 1e-9 { s / t } else { f64::NAN }).collect()
+        });
+        (means, total)
     }
 
-    /// Cellules à l'ombre pour un soleil donné : direction horizontale et pente du rayon.
-    fn shadow(&self, ground: &[f64], top: &[f64], angle: f64, slope: f64) -> Vec<bool> {
-        let (dx, dz) = (angle.cos(), angle.sin());
-        (0..top.len())
-            .map(|i| {
-                let (x, z) = ((i % self.w) as f64, (i / self.w) as f64);
-                (2..90).any(|d| {
-                    let (a, b) = ((x + dx * d as f64).round(), (z + dz * d as f64).round());
-                    a >= 0.
-                        && b >= 0.
-                        && (a as usize) < self.w
-                        && (b as usize) < self.l
-                        && top[b as usize * self.w + a as usize] > ground[i] + 0.5 + slope * d as f64
-                })
+    /// `blur`, limité au rectangle qui peut atteindre `cells` : mêmes valeurs pour elles, sans parcourir
+    /// toute la zone. `weight` donne le poids de chaque cellule ; renvoie la moyenne pour chacune de `cells`.
+    pub fn blur_near(&self, value: &[f64], cells: &[usize], weight: &dyn Fn(usize) -> f64, sigma: f64) -> Vec<f64> {
+        let r = (3. * sigma).ceil() as usize;
+        let range = |of: &dyn Fn(usize) -> usize, end: usize| {
+            let (lo, hi) = cells.iter().fold((usize::MAX, 0), |(lo, hi), &i| (lo.min(of(i)), hi.max(of(i))));
+            (lo.saturating_sub(r), (hi + r + 1).min(end))
+        };
+        let (x0, x1) = range(&|i| i % self.w, self.w);
+        let (z0, z1) = range(&|i| i / self.w, self.l);
+        let part = Field { w: x1 - x0, l: z1 - z0 };
+        let inside = |i: usize| (i / self.w - z0) * part.w + i % self.w - x0;
+        let mut values = vec![0.; part.w * part.l];
+        let mut weights = vec![0.; part.w * part.l];
+        for &i in cells {
+            values[inside(i)] = value[i];
+            weights[inside(i)] = weight(i);
+        }
+        let (mean, _) = part.blur(&values, &weights, sigma);
+        cells.iter().map(|&i| mean[inside(i)]).collect()
+    }
+
+    /// Plus haut obstacle possible autour de chaque colonne, à la portée d'un rayon.
+    fn horizon(&self, top: &[f64]) -> Vec<f64> {
+        const SIDE: usize = 32;
+        // Trois blocs de 32 couvrent les 90 colonnes d'un rayon.
+        const AROUND: usize = 3;
+        let (bw, bl) = (self.w.div_ceil(SIDE), self.l.div_ceil(SIDE));
+        let mut block = vec![f64::MIN; bw * bl];
+        for (i, &t) in top.iter().enumerate() {
+            let b = &mut block[i / self.w / SIDE * bw + i % self.w / SIDE];
+            *b = b.max(t);
+        }
+        let wide: Vec<f64> = (0..bw * bl)
+            .map(|k| {
+                let (x, z) = (k % bw, k / bw);
+                let xs = x.saturating_sub(AROUND)..(x + AROUND + 1).min(bw);
+                let zs = z.saturating_sub(AROUND)..(z + AROUND + 1).min(bl);
+                zs.flat_map(|z| xs.clone().map(move |x| z * bw + x)).fold(f64::MIN, |m, j| m.max(block[j]))
             })
-            .collect()
+            .collect();
+        (0..top.len()).map(|i| wide[i / self.w / SIDE * bw + i % self.w / SIDE]).collect()
+    }
+
+    /// La colonne `i` est-elle à l'ombre pour un soleil donné : direction horizontale et pente du rayon ?
+    fn shaded(&self, ground: &[f64], top: &[f64], horizon: f64, (dx, dz): (f64, f64), slope: f64, i: usize) -> bool {
+        let (x, z) = ((i % self.w) as f64, (i / self.w) as f64);
+        for d in 2..90 {
+            let need = ground[i] + 0.5 + slope * d as f64;
+            if horizon <= need {
+                return false;
+            }
+            let (a, b) = ((x + dx * d as f64).round(), (z + dz * d as f64).round());
+            if a >= 0.
+                && b >= 0.
+                && (a as usize) < self.w
+                && (b as usize) < self.l
+                && top[b as usize * self.w + a as usize] > need
+            {
+                return true;
+            }
+        }
+        false
     }
 
     /// Retrouve le soleil de la photo : celui dont les ombres calculées expliquent le mieux les zones sombres.
     fn sun(&self, ground: &[f64], top: &[f64], light: &[f64], use_cell: &[bool]) -> Option<Vec<bool>> {
+        let horizon = self.horizon(top);
+        let used: Vec<usize> = (0..light.len()).filter(|&i| use_cell[i]).collect();
         let score = |angle: f64, slope: f64| {
-            let shade = self.shadow(ground, top, angle, slope);
+            let toward = (angle.cos(), angle.sin());
             let (mut n, mut sum) = ([0.; 2], [0.; 2]);
             let mut square = 0.;
-            for i in (0..light.len()).filter(|&i| use_cell[i]) {
-                let k = shade[i] as usize;
+            for &i in &used {
+                let k = self.shaded(ground, top, horizon[i], toward, slope, i) as usize;
                 n[k] += 1.;
                 sum[k] += light[i];
                 square += light[i] * light[i];
@@ -486,7 +568,9 @@ impl Field {
         let (_, a, k) = search(&turn, &[0.5, 0.8, 1.2, 1.8]);
         let near: Vec<f64> = (-3..=3).map(|i| a + (i as f64 * 4.).to_radians()).collect();
         let (score, a, k) = search(&near, &[k * 0.75, k * 0.87, k, k * 1.15, k * 1.3]);
-        (score > 0.25).then(|| self.shadow(ground, top, a, k))
+        let toward = (a.cos(), a.sin());
+        (score > 0.25)
+            .then(|| par::map(top.len(), &|i| self.shaded(ground, top, horizon[i], toward, k, i)))
     }
 }
 
@@ -865,8 +949,14 @@ pub fn paint(site: &Site, catalog: &Catalog, report: Report) -> Result<Paint> {
     kinds.sort();
     kinds.dedup();
     let total = kinds.len();
-    for (step, k) in kinds.into_iter().enumerate() {
-        report("Choix des blocs", &format!("{} ({} sur {total})", label(k), step + 1));
+    let started = AtomicUsize::new(0);
+    // Chaque revêtement ne lit que les données communes : on les traite en même temps, sauf si la zone est
+    // si grande que la mémoire ne suivrait pas.
+    let lanes = ((1 << 23) / n.max(1)).max(1);
+    let painted = par::each_on(lanes, total, &|step| {
+        let k = kinds[step];
+        let done = started.fetch_add(1, Ordering::Relaxed);
+        report("Choix des blocs", &format!("{} ({} sur {total})", label(k), done + 1));
         let cells: Vec<usize> = (0..n).filter(|&i| kind[i] == k).collect();
         let (role, cover) = k;
         let blocks: Vec<&Block> = catalog.blocks.iter().collect();
@@ -875,9 +965,8 @@ pub fn paint(site: &Site, catalog: &Catalog, report: Report) -> Result<Paint> {
         let mut weight: Vec<f64> = vec![0.; n];
         cells.iter().filter(|&&i| clear[i]).for_each(|&i| weight[i] = 1.);
         for tolerance in [14., 9.] {
-            let (local, _) = field.blur(&color.iter().map(|c| c[0]).collect::<Vec<_>>(), &weight, 6.);
-            let (a, _) = field.blur(&color.iter().map(|c| c[1]).collect::<Vec<_>>(), &weight, 6.);
-            let (b, _) = field.blur(&color.iter().map(|c| c[2]).collect::<Vec<_>>(), &weight, 6.);
+            let [l, a, b] = [channel(0), channel(1), channel(2)];
+            let ([local, a, b], _) = field.blurs([&l, &a, &b], &weight, 6.);
             for &i in &cells {
                 let hue = (color[i][1] - a[i]).hypot(color[i][2] - b[i]);
                 if (color[i][0] - local[i]).abs() > tolerance || hue > 0.45 * tolerance {
@@ -960,10 +1049,8 @@ pub fn paint(site: &Site, catalog: &Catalog, report: Report) -> Result<Paint> {
         let target = [(low + high) / 2., center[1], center[2]];
         let count = ((spread / 1.8) as usize).clamp(3, 8);
         let ramp = palette::ramp(&blocks, target, spread, count, grain);
-        let first = out.blocks.len() as u16;
-        out.blocks.extend(ramp.iter().map(|b| b.state.clone()));
-        out.colors.extend(ramp.iter().map(|b| b.color));
 
+        let mut chosen = Vec::with_capacity(cells.len());
         for &i in &cells {
             let (x, z) = ((i % field.w) as f64, (i / field.w) as f64);
             let light = lightness[i];
@@ -975,8 +1062,18 @@ pub fn paint(site: &Site, catalog: &Catalog, report: Report) -> Result<Paint> {
             let a = along[i];
             let mix = if role == Role::Road { noise(a.s / 3.5, a.t * a.half, 3) } else { noise(x / 2.2, z / 2.2, 3) };
             let chance = 0.7 * mix + 0.3 * hash(x as i64, z as i64, 4);
-            out.cells[i] = first + if part > chance { above } else { below } as u16;
+            chosen.push((i, if part > chance { above } else { below } as u16));
         }
+        let ramp: Vec<(String, Lab)> = ramp.iter().map(|b| (b.state.clone(), b.color)).collect();
+        (ramp, chosen)
+    });
+    for (ramp, chosen) in painted {
+        let first = out.blocks.len() as u16;
+        for (state, color) in ramp {
+            out.blocks.push(state);
+            out.colors.push(color);
+        }
+        chosen.into_iter().for_each(|(i, block)| out.cells[i] = first + block);
     }
     // Bordures : l'escalier dont la couleur se rapproche le plus du bloc remplacé.
     let closest = |color: Lab| {
@@ -1035,6 +1132,7 @@ pub fn paint(site: &Site, catalog: &Catalog, report: Report) -> Result<Paint> {
     out.soft = kind.iter().map(|k| matches!(k.0, Role::Lawn | Role::Shade | Role::Soil)).collect();
     out.trees = trees.unwrap_or_default();
     out.water = water;
+    out.photo = Some(photo);
     out.warnings = warnings;
     Ok(out)
 }

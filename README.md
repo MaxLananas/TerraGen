@@ -33,7 +33,7 @@ You need an internet connection, and the block textures of Minecraft Java. Terra
 ## How to use it
 
 1. Search for an address, or move around the map.
-2. Click to place the corners of your area (up to 800 blocks per side).
+2. Click to place the corners of your area. There is no fixed size limit: large areas need more time and memory (about 4 GB and a few minutes for 2500 × 2500 blocks), and skip the 3D preview above 1600 × 1600.
 3. Click **Générer** and follow each step of the computation.
 4. Check the result in the 3D preview, then **Enregistrer le .schem…**
 5. In game, after `//schem load`:
