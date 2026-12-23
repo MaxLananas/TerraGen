@@ -52,4 +52,6 @@ jobs:
             grep -E "^(error|warning: unused)|: error|panicked|FAILED|^ +left|^ +right|^test .*FAILED" -A2 test.log \
               | head -40 | while IFS= read -r line; do echo "::error::${line:0:500}"; done
           fi
+          # Preuve visible que les tests ont bien tourné.
+          awk '/^test result/ { ok += $4; ko += $6 } END { print "::notice::" ok + 0 " tests réussis, " ko + 0 " échoués" }' test.log
           exit "$status"
