@@ -568,6 +568,9 @@ pub fn build(zone: &[[f64; 2]], y_offset: i32, catalog: Option<&Catalog>, report
                 y_offset,
             };
             let (decor, unseen) = crate::trace::time("ponts : construction", || bridge::raise(spans, &land));
+            if spans.survey.mute {
+                paint.warnings.push("OpenStreetMap ne répond pas : des ponts peuvent manquer d'arches.".into());
+            }
             if unseen > 0 {
                 paint.warnings.push(format!(
                     "{unseen} pont(s) dont le LiDAR ne voit pas les piles, cachées sous le tablier : à poser à la main."

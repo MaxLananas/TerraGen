@@ -10,18 +10,20 @@ use crate::palette::{self, Block, Catalog, Lab};
 use crate::projection::from_geo;
 use crate::trees::Decor;
 use crate::{Result, par};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 type Line = Vec<[f64; 2]>;
 
 /// Ce que le relevé et les cartes savent des ponts, en blocs (altitude en mètres).
 #[derive(Default)]
-struct Survey {
+pub struct Survey {
     points: Vec<Point>,
     /// Voies portées.
     lines: Vec<Line>,
     /// Ponts que la carte dit en arc.
     arches: Vec<Line>,
+    /// La carte n'a pas répondu.
+    pub mute: bool,
 }
 
 pub struct Early {
@@ -100,7 +102,8 @@ fn survey(b: Bounds) -> Result<Survey> {
     Ok(Survey {
         points: blocks(points?),
         lines: lines.iter().map(project).collect(),
-        arches: arches.iter().map(project).collect(),
+        mute: arches.is_none(),
+        arches: arches.iter().flatten().map(project).collect(),
     })
 }
 
@@ -126,19 +129,20 @@ fn blocks(points: Vec<Point>) -> Vec<Point> {
 }
 
 /// Ponts en arc d'OpenStreetMap. Un échec ne coûte que les arches que le relevé n'a pas vues.
-fn arched(b: Bounds) -> Vec<Line> {
+fn arched(b: Bounds) -> Option<Vec<Line>> {
     let query = |b: Bounds| {
         format!(
             "[out:json][timeout:20];way[\"bridge:structure\"=\"arch\"]({:.6},{:.6},{:.6},{:.6});out geom;",
             b.lat0, b.lon0, b.lat1, b.lon1
         )
     };
-    let Ok(answer) = ign::openstreetmap_tiles(b, &query) else { return Vec::new() };
+    // Les serveurs saturent par moments, et un pont sans ses arches saute aux yeux.
+    let answer = (0..2).find_map(|_| ign::openstreetmap_tiles(b, &query).ok())?;
     let line = |e: &serde_json::Value| -> Line {
         let points = e["geometry"].as_array().into_iter().flatten();
         points.filter_map(|p| Some([p["lon"].as_f64()?, p["lat"].as_f64()?])).collect()
     };
-    answer["elements"].as_array().into_iter().flatten().map(line).collect()
+    Some(answer["elements"].as_array().into_iter().flatten().map(line).collect())
 }
 
 /// La zone, vue par les ponts.
@@ -163,7 +167,7 @@ pub struct Land<'a> {
 
 /// Tabliers mesurés : altitude par colonne.
 pub struct Decks {
-    survey: Survey,
+    pub survey: Survey,
     pub level: Vec<f64>,
     spans: Vec<Vec<usize>>,
 }
@@ -198,6 +202,23 @@ pub fn decks(early: Early, x0: i32, z0: i32, width: usize, ground: &[f64]) -> Re
             })
             .collect();
         fill.into_iter().for_each(|(i, z)| level[i] = z);
+    }
+    // Près des culées, le tablier est parfois classé en sol : il flotte pourtant au-dessus du terrain.
+    let mut tops: HashMap<usize, f64> = HashMap::new();
+    for p in survey.points.iter().filter(|p| p.class == 2) {
+        if let Some(i) = cell(p).filter(|&i| level[i].is_nan() && p.z > ground[i] + 1.5) {
+            tops.entry(i).or_default();
+            tops.entry(i).and_modify(|z| *z = if *z == 0. { p.z } else { z.max(p.z) });
+        }
+    }
+    let mut edge: Vec<usize> = (0..n).filter(|&i| !level[i].is_nan()).collect();
+    while let Some(i) = edge.pop() {
+        for j in ring(i, width, length) {
+            if level[j].is_nan() && tops.get(&j).is_some_and(|z| (z - level[i]).abs() < 0.4) {
+                level[j] = tops[&j];
+                edge.push(j);
+            }
+        }
     }
     let mut spans = Vec::new();
     let mut left: HashSet<usize> = (0..n).filter(|&i| !level[i].is_nan()).collect();
@@ -363,6 +384,12 @@ impl Face {
         s >= 0 && y >= 0 && s < self.w as i64 && y < self.h as i64 && self.on[y as usize * self.w + s as usize]
     }
 
+    fn clear(&mut self, s: i64, y: i64) {
+        if self.get(s, y) {
+            self.on[y as usize * self.w + s as usize] = false;
+        }
+    }
+
     fn set(&mut self, s: i64, y: i64) {
         if s >= 0 && y >= 0 && s < self.w as i64 && y < self.h as i64 {
             self.on[y as usize * self.w + s as usize] = true;
@@ -444,6 +471,177 @@ fn runs(on: &[bool], gap: usize) -> Vec<(usize, usize)> {
         }
     }
     out
+}
+
+/// Avant-bec : son emprise le long du pont, et sa hauteur au-dessus du fond.
+struct Nose {
+    from: f64,
+    to: f64,
+    rise: f64,
+}
+
+/// Groupes de cases qui se touchent.
+fn touching_cells(mut left: HashSet<(i32, i32, i32)>) -> Vec<Vec<(i32, i32, i32)>> {
+    let mut order: Vec<_> = left.iter().copied().collect();
+    order.sort_unstable();
+    let mut out = Vec::new();
+    for start in order {
+        if !left.remove(&start) {
+            continue;
+        }
+        let mut group = vec![start];
+        let mut k = 0;
+        while k < group.len() {
+            let (a, b, _) = group[k];
+            let near = (0..9).map(|d| (a + d % 3 - 1, b + d / 3 - 1, 0));
+            let near: Vec<_> = near.filter(|v| left.remove(v)).collect();
+            group.extend(near);
+            k += 1;
+        }
+        out.push(group);
+    }
+    out
+}
+
+/// Emprise de chaque pile au milieu du pont, d'après ses becs.
+fn piers_of(noses: &[Vec<Nose>; 2], pairs: &[(f64, f64)], shift: &[[i64; 2]], w: usize) -> Vec<(usize, usize)> {
+    let mut found: Vec<(f64, f64)> = Vec::new();
+    for (side, list) in noses.iter().enumerate() {
+        for n in list {
+            let c = (n.from + n.to) / 2.;
+            let by = shift[(c.max(0.) as usize).min(w - 1)];
+            let mid = c + if side == 0 { by[0] as f64 } else { -(by[1] as f64) };
+            let twin = pairs.iter().map(|p| p.0).find(|m| (m - mid).abs() < 4.);
+            // Vu d'un seul côté, il doit dépasser tout bateau.
+            if twin.is_none() && n.rise < 5. {
+                continue;
+            }
+            let (mid, wide) = (twin.unwrap_or(mid), n.to - n.from);
+            match found.iter_mut().find(|f| (f.0 - mid).abs() < 6.) {
+                Some(f) => f.1 = f.1.max(wide),
+                None => found.push((mid, wide)),
+            }
+        }
+    }
+    found.sort_by(|a, b| a.0.total_cmp(&b.0));
+    // D'un bec, on ne voit parfois qu'un flanc : les piles d'un même pont se ressemblent.
+    let usual = middle(&mut found.iter().map(|f| f.1).collect::<Vec<_>>());
+    let sized = |&(c, wide): &(f64, f64)| {
+        let wide = if wide < 0.7 * usual { usual } else { wide }.round().max(2.);
+        let a = (c - wide / 2.).round().max(0.) as usize;
+        (a, (a + wide as usize).min(w))
+    };
+    found.iter().map(sized).collect()
+}
+
+/// Voûte ajustée sur les points les plus bas de sa rive : naissance, clé, et forme (0 ellipse, 1 parabole).
+fn vault(points: &[(f64, f64)], a: f64, b: f64, low: f64, top: f64) -> Option<(f64, f64, u8)> {
+    let mut bins: BTreeMap<i64, f64> = BTreeMap::new();
+    for &(s, z) in points.iter().filter(|p| p.0 > a && p.0 < b && p.1 < top) {
+        let bin = bins.entry(s.floor() as i64).or_insert(f64::MAX);
+        *bin = bin.min(z);
+    }
+    if bins.len() < 4 || top < low + 1.5 {
+        return None;
+    }
+    let steps = |from: f64, to: f64| (0..=((to - from) / 0.25).max(0.) as usize).map(move |k| from + k as f64 * 0.25);
+    let mut best = (f64::MAX, (0., 0., 0));
+    for (spring, shape) in steps(low, top - 1.).flat_map(|s| [(s, 0), (s, 1)]) {
+        for crown in steps((spring + 1.).max(top - 4.), top) {
+            let miss = bins.iter().map(|(s, z)| {
+                let d = z - bow((spring, crown, shape), a, b, *s as f64 + 0.5);
+                // Rien ne pend sous une voûte ; au-dessus, on peut n'avoir vu que la corniche.
+                (if d < 0. { -2. * d } else { d }).min(3.)
+            });
+            let miss = miss.sum::<f64>();
+            if miss < best.0 {
+                best = (miss, (spring, crown, shape));
+            }
+        }
+    }
+    (best.0 < 1.2 * bins.len() as f64).then_some(best.1)
+}
+
+/// Bouts d'une arche isolée, cherchés sur les points de sa rive.
+fn single(points: &[(f64, f64)], low: &dyn Fn(f64) -> f64, top: &dyn Fn(f64) -> f64) -> Option<(f64, f64)> {
+    let mut bins: BTreeMap<i64, f64> = BTreeMap::new();
+    for &(s, z) in points.iter().filter(|p| p.1 < top(p.0)) {
+        let bin = bins.entry(s.floor() as i64).or_insert(f64::MAX);
+        *bin = bin.min(z);
+    }
+    let (first, last) = (*bins.keys().next()?, *bins.keys().next_back()?);
+    if bins.len() < 10 || last - first < 12 {
+        return None;
+    }
+    let mut best = (f64::MAX, None);
+    let reach = (last - first) / 4;
+    for (a, b) in (first - 2..first + reach).flat_map(|a| (last - reach..last + 3).map(move |b| (a, b))) {
+        let (from, to) = (a as f64, b as f64);
+        let mid = (from + to) / 2.;
+        // Bas et haut de la voûte tirés des points : la recherche ne porte que sur ses bouts et sa naissance.
+        let (floor, roof) = (low(mid), top(mid));
+        for (k, shape) in (0..((roof - floor) * 2.).max(0.) as usize).flat_map(|k| [(k, 0), (k, 1)]) {
+            for crown in [roof, roof - 0.5, roof - 1., roof - 1.5] {
+                let spring = floor + k as f64 / 2.;
+                if spring + 1. > crown {
+                    continue;
+                }
+                let miss = bins.iter().map(|(&s, z)| {
+                    if s < a || s >= b {
+                        return 1.;
+                    }
+                    let d = z - bow((spring, crown, shape), from, to, s as f64 + 0.5);
+                    (if d < 0. { -2. * d } else { d }).min(2.)
+                });
+                let miss = miss.sum::<f64>();
+                if miss < best.0 {
+                    best = (miss, Some((from, to)));
+                }
+            }
+        }
+    }
+    let (a, b) = best.1?;
+    // Les deux reins doivent être vus : d'un seul côté, tout talus fait l'affaire.
+    let third = (b - a) / 3.;
+    let left = bins.keys().filter(|s| (a..a + third).contains(&(**s as f64))).count();
+    let right = bins.keys().filter(|s| (b - third..b).contains(&(**s as f64))).count();
+    (best.0 < 0.6 * bins.len() as f64 && left >= 4 && right >= 4).then_some((a, b))
+}
+
+/// Demi-lunes d'une rive : avancées courtes du tablier, régulièrement espacées.
+fn bastions(far: &mut [Vec<f64>], near_water: &dyn Fn(usize) -> bool) -> Vec<Nose> {
+    // Le troisième point le plus écarté : un point perdu ne fait pas une avancée.
+    let rim: Vec<Option<f64>> = far
+        .iter_mut()
+        .map(|t| {
+            t.sort_by(f64::total_cmp);
+            (t.len() >= 6).then(|| t[t.len() - 3])
+        })
+        .collect();
+    let bulge = |s: usize| {
+        let around = &rim[s.saturating_sub(8)..(s + 9).min(rim.len())];
+        let usual = middle(&mut around.iter().flatten().copied().collect::<Vec<_>>());
+        near_water(s) && rim[s].is_some_and(|t| t - usual > 1.1 && t - usual < 4.)
+    };
+    let found: Vec<(usize, usize)> = runs(&(0..rim.len()).map(bulge).collect::<Vec<_>>(), 1);
+    let found: Vec<(usize, usize)> = found.into_iter().filter(|r| r.1 - r.0 <= 7).collect();
+    let mid = |r: &(usize, usize)| (r.0 + r.1) as f64 / 2.;
+    // La plus longue suite régulière : l'évasement d'une culée n'en fait pas partie.
+    let regular = |r: &[(usize, usize)]| {
+        let gaps: Vec<f64> = r.windows(2).map(|r| mid(&r[1]) - mid(&r[0])).collect();
+        let usual = middle(&mut gaps.clone());
+        usual >= 8. && gaps.iter().all(|g| (g - usual).abs() <= 0.2 * usual)
+    };
+    let all = (0..found.len()).flat_map(|a| (a + 2..=found.len()).map(move |b| (a, b)));
+    let best = all.filter(|&(a, b)| regular(&found[a..b])).max_by_key(|(a, b)| b - a).unwrap_or((0, 0));
+    found[best.0..best.1].iter().map(|r| Nose { from: mid(r) - 2., to: mid(r) + 2., rise: 9. }).collect()
+}
+
+/// Hauteur d'une voûte en `s`.
+fn bow((spring, crown, shape): (f64, f64, u8), a: f64, b: f64, s: f64) -> f64 {
+    let u = (2. * (s - a) / (b - a) - 1.).clamp(-1., 1.);
+    let rise = 1. - u * u;
+    spring + (crown - spring) * if shape == 0 { rise.sqrt() } else { rise }
 }
 
 /// Vis-à-vis des deux rives : milieu et décalage, quand chacun est le plus proche de l'autre.
@@ -649,6 +847,118 @@ fn span(decks: &Decks, cells: &[usize], land: &Land) -> (HashMap<(i32, usize), S
             || shaft[side_of(p.0, p.1)][near].contains(&true)
     });
 
+    // Avant-becs, vus en plan : un demi-disque ou un V posé contre la rive, dans l'eau des deux côtés.
+    let mut noses: [Vec<Nose>; 2] = [Vec::new(), Vec::new()];
+    // Le parapet déborde souvent du mur : les écarts se comptent depuis le mur.
+    let beyond = |s: f64, t: f64| (edges[slot(s)][0] - t).max(t - edges[slot(s)][1]);
+    let wall = [0, 1].map(|side| {
+        let near = below.iter().filter(|p| side_of(p.0, p.1) == side && beyond(p.0, p.1).abs() < 1.6);
+        let mut near: Vec<f64> = near.map(|p| beyond(p.0, p.1)).collect();
+        near.sort_by(f64::total_cmp);
+        near.get(near.len() / 4).copied().unwrap_or(0.)
+    });
+    let beyond = |p: &(f64, f64, f64, usize)| beyond(p.0, p.1) - wall[side_of(p.0, p.1)];
+    let mut strays: HashSet<(i32, i32, i32)> = HashSet::new();
+    for (side, noses) in noses.iter_mut().enumerate() {
+        let seen: Vec<&(f64, f64, f64, usize)> =
+            below.iter().filter(|p| side_of(p.0, p.1) == side && beyond(p) > 0.5).collect();
+        let cells = seen.iter().map(|p| (p.0.floor() as i32, p.1.floor() as i32, 0)).collect();
+        for group in touching_cells(cells) {
+            let group: HashSet<(i32, i32, i32)> = group.into_iter().collect();
+            let own: Vec<_> =
+                seen.iter().filter(|p| group.contains(&(p.0.floor() as i32, p.1.floor() as i32, 0))).collect();
+            let range = |f: &dyn Fn(&(f64, f64, f64, usize)) -> f64| {
+                own.iter().map(|p| f(p)).fold((f64::MAX, f64::MIN), |(a, b), v| (a.min(v), b.max(v)))
+            };
+            let (a, b) = range(&|p| p.0 - from);
+            let (near, away) = range(&beyond);
+            let (base, rise) = range(&|p| p.2 - soil[slot(p.0)]);
+            let water = |s: f64| wet[(s.max(0.) as usize).min(w - 1)];
+            if !water(a - 4.) || !water(b + 4.) {
+                continue;
+            }
+            // Un bec s'affine vers son bout ; un bateau garde sa largeur.
+            let tip = own.iter().filter(|p| beyond(p) > away - 0.6).map(|p| p.0 - from);
+            let tip = tip.fold((f64::MAX, f64::MIN), |(a, b), v| (a.min(v), b.max(v)));
+            let pointed = tip.1 - tip.0 < 0.75 * (b - a);
+            let high = rise > 5. || ((pointed || away < 2.5) && rise > 1.5);
+            // Il sort de l'eau : les suspentes et les poutres d'un grand pont restent sous le tablier.
+            let high = high && base < 4.5;
+            if own.len() >= 8 && b - a >= 1. && b - a < 9. && near < 1.8 && away > 1. && away < 5. && high {
+                noses.push(Nose { from: a, to: b, rise });
+            } else {
+                strays.extend(own.iter().map(|p| key(p.3, p.2)));
+            }
+        }
+    }
+    let across = |noses: &[Vec<Nose>; 2]| {
+        let at = |side: usize| noses[side].iter().map(|n| (n.from + n.to) / 2.).collect::<Vec<f64>>();
+        facing(&at(0), &at(1), broad / 2.)
+    };
+    let mut pairs = across(&noses);
+    let mut sole = None;
+    // Piles cachées sous le tablier, mais que des demi-lunes du parapet surmontent, à intervalle régulier.
+    let mut refuges = false;
+    if pairs.is_empty() {
+        let found = [0, 1].map(|side| {
+            let mut far: Vec<Vec<f64>> = vec![Vec::new(); w];
+            for p in decks.survey.points.iter().filter(|p| p.class == cloud::DECK) {
+                let (s, t) = frame.locate([p.x, p.y]);
+                if s >= from && s < from + w as f64 && side_of(s, t) == side && t.abs() < broad {
+                    far[slot(s)].push(if side == 0 { -t } else { t });
+                }
+            }
+            bastions(&mut far, &|s| wet[s.saturating_sub(6)..(s + 7).min(w)].contains(&true))
+        });
+        if found.iter().all(|f| f.len() >= 2) && found.iter().any(|f| f.len() >= 3) {
+            // Sans la carte, il faut que les deux rives se répondent.
+            let facing = across(&found);
+            if arch || facing.len() >= 2 {
+                (noses, pairs, refuges) = (found, facing, true);
+            }
+        }
+    }
+    // Une seule grande arche, d'une rive à l'autre ou entre deux piles.
+    if pairs.is_empty() {
+        let found = [0, 1].map(|side| {
+            let rim = below.iter().filter(|p| side_of(p.0, p.1) == side && beyond(p).abs() < 0.8 && wet[slot(p.0)]);
+            let rim: Vec<(f64, f64)> = rim.map(|p| (p.0 - from, p.2)).collect();
+            single(&rim, &|s| soil[(s as usize).min(w - 1)] + 1., &|s| deck[(s as usize).min(w - 1)] - 0.8)
+        });
+        if let Some((a, b)) = match found {
+            [Some(a), Some(b)] if (a.0 - b.0).abs().max((a.1 - b.1).abs()) < broad / 2. => Some((a, b)),
+            [Some(a), None] | [None, Some(a)] if arch => Some((a, a)),
+            _ => None,
+        } {
+            let water = |s: f64| s >= 0. && wet.get(s as usize).is_some_and(|w| *w);
+            // Une naissance en pleine eau repose sur une pile ; on n'en voit que la face, quatre blocs est l'ordinaire.
+            let mid = ((a.0 + b.0) / 2., (a.1 + b.1) / 2.);
+            for (noses, v) in noses.iter_mut().zip([a, b]) {
+                *noses = Vec::new();
+                if water(mid.0 - 8.) {
+                    noses.push(Nose { from: v.0 - 4., to: v.0, rise: 9. });
+                }
+                if water(mid.1 + 8.) {
+                    noses.push(Nose { from: v.1, to: v.1 + 4., rise: 9. });
+                }
+            }
+            pairs = across(&noses);
+            sole = Some(mid);
+        }
+    }
+    // Des becs de part et d'autre, et les reins d'une voûte qui s'en écartent en montant : le pont est en arc.
+    let haunch = |c: f64| {
+        let edge = |p: &&(f64, f64, f64, usize)| beyond(p).abs() < 0.8;
+        let far = |p: &&(f64, f64, f64, usize)| (4. ..12.).contains(&(p.0 - from - c).abs());
+        below.iter().filter(edge).filter(far).count() >= 8
+    };
+    let arch = arch || (!pairs.is_empty() && pairs.iter().filter(|p| haunch(p.0)).count() * 2 > pairs.len());
+    let arch = arch || refuges || sole.is_some();
+    let vaulted = arch && (!pairs.is_empty() || sole.is_some());
+    if vaulted {
+        below.retain(|p| !strays.contains(&key(p.3, p.2)));
+    }
+
     // Loin de la rive, une pile qui s'évase ou un bec se voit des deux côtés ; un camion, d'un seul.
     let mut far = [vec![0f64; w], vec![0f64; w]];
     for p in &below {
@@ -705,23 +1015,12 @@ fn span(decks: &Decks, cells: &[usize], land: &Land) -> (HashMap<(i32, usize), S
         hits as f64 * (1. - 0.2 * d.abs() as f64 / (most_skew + 1) as f64)
     };
     let skew = (-most_skew..=most_skew).max_by(|a, b| score(*a).total_cmp(&score(*b))).unwrap_or(0);
-    let skew = if score(skew) > 1.3 * score(0) + 25. { skew } else { 0 };
+    let skew = if !vaulted && score(skew) > 1.3 * score(0) + 25. { skew } else { 0 };
     // Tout se ramène au milieu du pont.
     let mut shift = vec![[skew.div_euclid(2), skew - skew.div_euclid(2)]; w];
     // Un vieux pont a parfois un biais propre à chaque pile : il se lit d'un bec à celui d'en face.
-    if arch && skew == 0 {
-        let beaks = [0, 1].map(|side: usize| {
-            let on = |s: usize| {
-                let water = wet[s.saturating_sub(4)..(s + 5).min(w)].contains(&true);
-                let top = deck[s].floor() as i64 - y0 - 2;
-                water && (0..top).filter(|&y| sides[side].get(s as i64, y)).count() >= 2
-            };
-            let found = runs(&(0..w).map(on).collect::<Vec<_>>(), 2);
-            let found = found.into_iter().filter(|r| (2..=16).contains(&(r.1 - r.0)));
-            found.map(|r| (r.0 + r.1) as f64 / 2.).collect::<Vec<f64>>()
-        });
-        let pairs = facing(&beaks[0], &beaks[1], broad / 2.);
-        if pairs.len() >= 2 && pairs.iter().any(|p| p.1.abs() >= 2.) {
+    if vaulted {
+        if pairs.iter().any(|p| p.1.abs() >= 2.) {
             for (s, shift) in shift.iter_mut().enumerate() {
                 let lean = between(&pairs, s as f64 + 0.5).round() as i64;
                 *shift = [lean.div_euclid(2), lean - lean.div_euclid(2)];
@@ -751,14 +1050,16 @@ fn span(decks: &Decks, cells: &[usize], land: &Land) -> (HashMap<(i32, usize), S
 
     // Les deux faces ensemble ; un bouchon d'une case pour les manques du semis.
     let both = core.map(|s, y| see(&sides, 0, s, y) || see(&sides, 1, s, y));
+    // Mesuré : 0 pour la maçonnerie, 0,04 pour les poutres d'un pont suspendu, 0,057 et plus à Garabit.
     let lattice = {
         let wide = both.map(|s, y| both.around(s, y, 1) > 0);
-        both.map(|s, y| both.get(s, y) || wide.around(s, y, 1) == 9).holes() > 0.12
+        both.map(|s, y| both.get(s, y) || wide.around(s, y, 1) == 9).holes() > 0.048
     };
     if lattice {
         // Rien n'est plein, sauf les socles de pierre.
         core = core.map(|s, y| core.get(s, y) && both.around(s, y, 2) >= 21);
     }
+    let vaulted = vaulted && !lattice;
     // Rive du tablier et reins des voûtes : jusqu'où descend la suite de points sous le bord.
     let skirt: Vec<Option<i64>> = (0..w)
         .map(|k| {
@@ -784,7 +1085,13 @@ fn span(decks: &Decks, cells: &[usize], land: &Land) -> (HashMap<(i32, usize), S
         let mut depth: Vec<f64> = (0..w).filter_map(|k| Some((top(k) - skirt[k]?) as f64)).collect();
         depth.sort_by(f64::total_cmp);
         // À la clé d'une voûte, il ne reste que l'épaisseur du tablier.
-        if depth.len() * 4 >= w && !lattice { depth[depth.len() / 5].min(6.) as i64 } else { 0 }
+        if vaulted {
+            1
+        } else if depth.len() * 4 >= w && !lattice {
+            depth[depth.len() / 5].min(6.) as i64
+        } else {
+            0
+        }
     };
     let under = |k: usize| deck[k].floor() as i64 - y0 - thick - 1;
     let floor = |k: usize| soil[k].floor() as i64 - y0;
@@ -829,7 +1136,9 @@ fn span(decks: &Decks, cells: &[usize], land: &Land) -> (HashMap<(i32, usize), S
     }
     // D'un seul côté, ce peut être un bateau ou un poteau : il faut un pont en arc, et plus haut qu'un bateau.
     for side in 0..2 {
-        for r in feet[side].iter().filter(sized).filter(|_| arch) {
+        // Contre la rive, c'est le quai.
+        let afloat = |r: &&(usize, usize)| r.0 >= 4 && wet[r.0 - 4] && wet[(r.1 + 3).min(w - 1)];
+        for r in feet[side].iter().filter(sized).filter(|_| arch).filter(afloat) {
             let tall = (0..h as i64).filter(|&y| (r.0..r.1).any(|s| see(&sides, side, s as i64, y))).count();
             let base = (r.0..r.1).map(floor).min().unwrap_or(0);
             let top = (0..h as i64).rev().find(|&y| (r.0..r.1).any(|s| see(&sides, side, s as i64, y))).unwrap_or(0);
@@ -874,8 +1183,36 @@ fn span(decks: &Decks, cells: &[usize], land: &Land) -> (HashMap<(i32, usize), S
             let upright = high - low >= 7 && 2 * (high - low) >= 3 * (r.1 - r.0) as i64;
             let whole = rows.len() as i64 * 10 >= 8 * (high - low) && low - base <= 6;
             let new = piers.iter().all(|p| p.1 + 3 < r.0 || r.1 + 3 < p.0);
+            // Vu jusqu'au tablier, ce côté dit mieux la largeur que celui d'en face.
+            let full = 10 * (high - base) >= 8 * (under(r.0) - base);
+            if upright && whole && full && !new && 2 * near >= all {
+                // Sans le socle, plus large que le fût.
+                let shaft = |s: &usize| 3 * seen(*s).len() as i64 >= high - low;
+                let (a, b) =
+                    ((r.0..r.1).find(shaft).unwrap_or(r.0), (r.0..r.1).rev().find(shaft).unwrap_or(r.1 - 1) + 1);
+                if let Some(p) = piers.iter_mut().find(|p| p.0 < b && a < p.1 && p.1 - p.0 < b - a) {
+                    *p = (a, b);
+                }
+            }
             if upright && whole && new && 10 * near >= 3 * all && high - base >= 9 {
                 piers.push(r);
+            }
+        }
+    }
+    if vaulted {
+        let nosed = piers_of(&noses, &pairs, &shift, w);
+        // Des becs à fleur d'eau échappent parfois à la règle : leurs pieds, vus des deux côtés, suffisent alors.
+        if 2 * nosed.len() >= piers.len() {
+            piers = nosed;
+        }
+        piers.sort_unstable();
+    }
+    // Un camion rangé contre une pile n'en élargit pas le pied.
+    if !lattice && !vaulted && !piers.is_empty() {
+        for s in (0..w).filter(|&s| !wet[s] && !piers.iter().any(|r| (r.0.saturating_sub(1)..r.1 + 1).contains(&s))) {
+            let limit = floor(s) + TRUCK as i64 + 1;
+            if (limit..limit + 3).all(|y| !core.get(s as i64, y)) {
+                (0..limit).for_each(|y| core.clear(s as i64, y));
             }
         }
     }
@@ -886,9 +1223,9 @@ fn span(decks: &Decks, cells: &[usize], land: &Land) -> (HashMap<(i32, usize), S
         let seen = (a + 1..b).filter(|&y| measured.get(s as i64, y)).count() as i64;
         b - a > 8 && 4 * seen > 3 * (b - a)
     };
-    piers.retain(|r| !lattice && 2 * (r.0..r.1).filter(|&s| shaft(s)).count() < r.1 - r.0);
+    piers.retain(|r| vaulted || !lattice && 2 * (r.0..r.1).filter(|&s| shaft(s)).count() < r.1 - r.0);
     // Les piles d'un même pont se ressemblent : à un bloc ou deux près, c'est le semis de points qui varie.
-    if piers.len() >= 4 {
+    if piers.len() >= 4 && !vaulted {
         let usual = middle(&mut piers.iter().map(|r| (r.1 - r.0) as f64).collect::<Vec<_>>());
         for r in piers.iter_mut().filter(|r| ((r.1 - r.0) as f64 - usual).abs() <= 2.) {
             let start = (r.0 + r.1) as f64 / 2. - usual / 2.;
@@ -921,7 +1258,69 @@ fn span(decks: &Decks, cells: &[usize], land: &Land) -> (HashMap<(i32, usize), S
         }
     }
     // Voûtes que l'avion n'a pas vues : la carte dit « en arc », les piles sont mesurées.
-    if arch && piers.len() >= 2 {
+    if vaulted {
+        core = Face::new(w, h);
+        // Points de rive, ramenés au milieu du pont.
+        let rim = |p: &&(f64, f64, f64, usize)| beyond(p).abs() < 0.8;
+        let place = |p: &(f64, f64, f64, usize)| {
+            let by = shift[slot(p.0)];
+            let by = if side_of(p.0, p.1) == 0 { by[0] } else { -by[1] };
+            (p.0 - from + by as f64, p.2 - y0 as f64)
+        };
+        let rim: Vec<(f64, f64)> = below.iter().filter(rim).map(place).collect();
+        let deck_at = |s: f64| deck[(s.max(0.) as usize).min(w - 1)] - y0 as f64;
+        // Travées entre les piles, puis jusqu'aux rives : une portée ordinaire, ou le quai s'il vient avant.
+        let mut bays: Vec<(f64, f64)> = piers.windows(2).map(|p| (p[0].1 as f64, p[1].0 as f64)).collect();
+        let usual = middle(&mut bays.iter().map(|b| b.1 - b.0).collect::<Vec<_>>());
+        let ashore = |s: &usize| floor(*s) + 3 >= deck[*s].floor() as i64 - y0;
+        if let (Some(first), Some(last)) = (piers.first(), piers.last()) {
+            let before = (0..first.0).rev().find(ashore).unwrap_or(0) as f64;
+            let after = (last.1..w).find(ashore).unwrap_or(w) as f64;
+            let reach = if usual.is_finite() { usual * 1.05 } else { f64::MAX };
+            bays.push((before.max(first.0 as f64 - reach), first.0 as f64));
+            bays.push((last.1 as f64, after.min(last.1 as f64 + reach)));
+        } else {
+            bays.extend(sole);
+        }
+        bays.retain(|b| b.1 > b.0 + 2.);
+        let fits: Vec<_> = bays
+            .iter()
+            .map(|&(a, b)| {
+                let mid = (a + b) / 2.;
+                let low = floor(mid as usize) as f64 + 1.;
+                vault(&rim, a, b, low, deck_at(mid) - 0.8)
+            })
+            .collect();
+        // Une travée sans mesure prend la naissance et l'épaisseur de ses voisines.
+        let known = |f: &dyn Fn(usize, (f64, f64, u8)) -> f64| {
+            middle(&mut fits.iter().enumerate().filter_map(|(k, v)| v.map(|v| f(k, v))).collect::<Vec<_>>())
+        };
+        let spring = known(&|_, v| v.0);
+        let crown = known(&|k, v| deck_at((bays[k].0 + bays[k].1) / 2.) - v.1);
+        for (&(a, b), fit) in bays.iter().zip(&fits) {
+            let top = deck_at((a + b) / 2.);
+            let guess = (
+                if spring.is_finite() { spring } else { (top + floor(((a + b) / 2.) as usize) as f64) / 2. },
+                top - if crown.is_finite() { crown } else { 1.5 },
+                0,
+            );
+            let fit = fit.unwrap_or(guess);
+            for s in a.max(0.) as usize..(b.ceil() as usize).min(w) {
+                let y = bow(fit, a, b, s as f64 + 0.5).round() as i64;
+                (y..=under(s)).for_each(|y| core.set(s as i64, y));
+            }
+        }
+        for &(a, b) in &piers {
+            (a..b).for_each(|s| (floor(s) - 6..=under(s)).for_each(|y| core.set(s as i64, y)));
+        }
+        // Tout l'ouvrage est tracé : le relevé n'ajoute que les becs. Le reste passait sous l'arche.
+        own.retain(|&(x, z, y)| {
+            let (s, t) = frame.locate(center(z as usize * width + x as usize));
+            let by = shift[slot(s)];
+            let k = slot(s) as i64 + if side_of(s, t) == 0 { by[0] } else { -by[1] };
+            piers.iter().any(|r| (r.0 as i64 - 2..r.1 as i64 + 2).contains(&k)) || core.around(k, y as i64 - y0, 1) > 0
+        });
+    } else if arch && piers.len() >= 2 {
         piers.sort_unstable();
         let top = |r: (usize, usize)| {
             let seen =
@@ -1289,7 +1688,8 @@ fn span(decks: &Decks, cells: &[usize], land: &Land) -> (HashMap<(i32, usize), S
             fence.insert(i);
         }
     }
-    let gray = |b: &&Block| (0..3).map(|k| (b.color[k] - tint[k]).powi(2)).sum::<f64>();
+    // L'œil voit une teinte fausse bien avant une clarté fausse.
+    let gray = |b: &&Block| (0..3).map(|k| ((b.color[k] - tint[k]) * [1., 4., 4.][k]).powi(2)).sum::<f64>();
     let wall = land.catalog.walls.iter().min_by(|a, b| gray(a).total_cmp(&gray(b))).filter(|_| full);
     for &i in &fence {
         let joined = cross(i).map(|j| j.is_some_and(|j| fence.contains(&j)));
@@ -1340,7 +1740,10 @@ fn span(decks: &Decks, cells: &[usize], land: &Land) -> (HashMap<(i32, usize), S
         }
     }
     // Un pont court tient d'une rive à l'autre.
-    let held = lattice || w < 45 || (0..w).any(|s| (floor(s) + 2..under(s) - 1).any(|y| core.get(s as i64, y)));
+    let held = lattice
+        || w < 45
+        || sole.is_some()
+        || (0..w).any(|s| (floor(s) + 2..under(s) - 1).any(|y| core.get(s as i64, y)));
     (out, held)
 }
 
@@ -1393,6 +1796,34 @@ mod tests {
     }
 
     #[test]
+    fn arche_retrouvee_par_ses_reins() {
+        // Seuls les reins se voient, comme au pont Notre-Dame.
+        let real = (3., 11., 0);
+        let points: Vec<(f64, f64)> = (30..90)
+            .filter(|s| !(48..72).contains(s))
+            .map(|s| (s as f64 + 0.5, bow(real, 30., 90., s as f64 + 0.5)))
+            .collect();
+        let (a, b) = single(&points, &|_| 1., &|_| 11.).unwrap();
+        assert!((a - 30.).abs() <= 2. && (b - 90.).abs() <= 2., "{a} {b}");
+        let found = vault(&points, 30., 90., 1., 12.).unwrap();
+        assert!((bow(found, 30., 90., 60.) - 11.).abs() < 1.1, "{found:?}");
+        // Un talus n'a qu'un rein.
+        let slope: Vec<(f64, f64)> = (0..30).map(|s| (s as f64, 1. + s as f64 / 4.)).collect();
+        assert!(single(&slope, &|_| 0., &|_| 9.).is_none());
+    }
+
+    #[test]
+    fn demi_lunes_regulieres() {
+        let rim = |bumps: &[usize]| -> Vec<Vec<f64>> {
+            (0..100usize).map(|s| vec![if bumps.iter().any(|b| s.abs_diff(*b) <= 1) { 12. } else { 10. }; 8]).collect()
+        };
+        // Petit bras du Pont Neuf, avec l'évasement de la culée.
+        let found = bastions(&mut rim(&[22, 40, 60, 78, 90]), &|_| true);
+        assert_eq!(found.iter().map(|n| (n.from + n.to) / 2.).collect::<Vec<_>>(), [22.5, 40.5, 60.5, 78.5]);
+        assert!(bastions(&mut rim(&[]), &|_| true).is_empty());
+    }
+
+    #[test]
     fn biais_de_chaque_pile() {
         // Becs du Pont Neuf ; ceux de la première et de la cinquième pile manquent en aval.
         let pairs = facing(&[7., 29., 55.5, 81., 106., 132.5], &[36.5, 60.5, 87., 131.5], 11.5);
@@ -1425,7 +1856,7 @@ mod tests {
         }
         more(&mut |x, y, z| add(x, y, z, 1));
         let ground = vec![0.; width * length];
-        let survey = Survey { points, lines: vec![vec![[10., 20.], [90., 20.]]], arches: Vec::new() };
+        let survey = Survey { points, lines: vec![vec![[10., 20.], [90., 20.]]], arches: Vec::new(), mute: false };
         let stop = CancelOnDrop(Token::child());
         let early = Early { survey: job::apart(stop.0.clone(), move || Ok(survey)), _stop: stop };
         let decks = decks(early, 0, 0, width, &ground).unwrap();

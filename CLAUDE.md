@@ -86,6 +86,7 @@ Zones de référence :
 - `panoramax.openstreetmap.fr` admet une soixantaine de photos d'affilée, puis une par seconde : c'est ce qui dure le plus à froid.
 - D'où `photo::choose` : les photos se choisissent mur par mur avant le téléchargement. Ne pas tout redemander.
 - Sous un pont, le LiDAR voit aussi les camions (jusqu'à 4,5 m), les bateaux et les arbres : voir `TRUCK` et le test `piles_relevees_seulement`.
+- Ponts en maçonnerie : les piles se lisent aux avant-becs (en plan), les arches s'ajustent sur les points de rive, et les demi-lunes du parapet trahissent des piles cachées. Un bateau arrêté sous l'arche ressemble à une pile. Après une retouche, revoir les ponts de l'île de la Cité, Chaumont, Garabit, Pont de Pierre et Aquitaine.
 - Le modèle de terrain de l'IGN prend parfois un arc métallique pour du sol (Garabit).
 - Un fil se lance avec `par::spawn`, sinon l'annulation ne l'atteint pas ; pas de `job::check` sous verrou.
 - Pas de LiDAR HD partout (Belle-Île par exemple) : l'ancien relief est fusionné dans les mêmes grilles, mais il est faux de plusieurs mètres sur l'eau. Là (`Site::coarse`), c'est CoSIA qui situe la mer.
