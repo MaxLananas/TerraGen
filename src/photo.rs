@@ -1,8 +1,8 @@
 //! Façades lues sur les photos de rue libres de Panoramax : les vues à 360° sont recalées en comparant leur
 //! ligne de toits à celle du LiDAR, puis redressées sur chaque mur.
 
-use crate::ign::{Bounds, Raster};
-use crate::job::{CancelOnDrop, Outcome, Token};
+use crate::ign::{Bounds, Raster, mercator};
+use crate::job::{CancelOnDrop, Outcome, Task, Token, apart, collect};
 use crate::net::{self, Kind};
 use crate::palette::{Lab, from_srgb};
 use crate::{Result, job, par, trace};
@@ -12,7 +12,6 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::f64::consts::{PI, TAU};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
-use std::thread::JoinHandle;
 use std::time::Duration;
 
 /// Pixels par bloc d'une façade redressée.
@@ -61,11 +60,11 @@ impl Relief {
         let [x0, y0] = frame.flat([b.lon0, b.lat0]);
         let [x1, y1] = frame.flat([b.lon1, b.lat1]);
         let (w, h) = (((x1 - x0) / STEP) as usize, ((y1 - y0) / STEP) as usize);
-        let at = &|k: usize| {
-            let g = frame.geo([x0 + ((k % w) as f64 + 0.5) * STEP, y0 + ((k / w) as f64 + 0.5) * STEP]);
-            raster.sample(g[0], g[1]).map_or(f32::NAN, |v| v as f32)
-        };
-        let data = par::map(w * h, at);
+        // La projection va par lignes et par colonnes : inutile de la refaire à chaque case.
+        let place = |k: usize| frame.geo([x0 + (k as f64 + 0.5) * STEP, y0 + (k as f64 + 0.5) * STEP]);
+        let xs: Vec<f64> = (0..w).map(|i| mercator(place(i)[0], 0.)[0]).collect();
+        let ys: Vec<f64> = (0..h).map(|j| mercator(0., place(j)[1])[1]).collect();
+        let data = par::map(w * h, &|k| raster.at([xs[k % w], ys[k / w]]).map_or(f32::NAN, |v| v as f32));
         let top = data.iter().fold(f32::MIN, |m, &v| m.max(v)) as f64;
         Relief { x0, y0, w, h, data, top }
     }
@@ -295,9 +294,37 @@ fn search(b: Bounds) -> Result<Found> {
     Ok(out)
 }
 
-/// Hauteur de la ligne de toits dans chaque direction de la photo, en degrés.
-fn skyline(image: &RgbImage) -> Vec<f64> {
-    let (w, h) = (image.width() as usize, image.height() as usize);
+/// La même photo, réduite aux rangées que lit `skyline`, et sa vraie hauteur. Un JPEG ordinaire se décode de haut en
+/// bas : il suffit d'annoncer une image moins haute. `None` pour les autres.
+fn upper(file: &[u8]) -> Option<(Vec<u8>, usize)> {
+    let mut at = 2;
+    // En-têtes : FF, nature, longueur sur deux octets.
+    while *file.get(at)? == 0xff {
+        let (kind, size) = (*file.get(at + 1)?, u16::from_be_bytes([*file.get(at + 2)?, *file.get(at + 3)?]) as usize);
+        match kind {
+            0xc0 => {
+                let height = u16::from_be_bytes([*file.get(at + 5)?, *file.get(at + 6)?]) as usize;
+                // Une marge : le décodeur mélange les couleurs des dernières rangées avec les suivantes.
+                let kept = (height * LOWEST).div_ceil(360) + height.div_ceil(360) + 32;
+                let mut part = file.to_vec();
+                part[at + 5..at + 7].copy_from_slice(&(kept.min(height) as u16).to_be_bytes());
+                return Some((part, height));
+            }
+            0xc1..=0xcf if !matches!(kind, 0xc4 | 0xc8 | 0xcc) => return None,
+            0xda => return None,
+            _ => at += 2 + size,
+        }
+    }
+    None
+}
+
+/// Dernière des 360 rangées où l'on cherche encore les toits.
+const LOWEST: usize = 200;
+
+/// Hauteur de la ligne de toits dans chaque direction de la photo, en degrés. `h` : hauteur de la photo entière, dont
+/// `image` peut n'être que le haut.
+fn skyline(image: &RgbImage, h: usize) -> Vec<f64> {
+    let w = image.width() as usize;
     let (cw, ch) = ((w / AROUND).max(1), (h / 360).max(1));
     let mean = |c: usize, r: usize| {
         let mut sum = [0.; 3];
@@ -309,13 +336,14 @@ fn skyline(image: &RgbImage) -> Vec<f64> {
         }
         sum.map(|s| s / (cw * ch) as f64)
     };
-    let row = |c| (5..200).find(|&r| !is_sky(mean(c, r))).unwrap_or(200);
+    let row = |c| (5..LOWEST).find(|&r| !is_sky(mean(c, r))).unwrap_or(LOWEST);
     (0..AROUND).map(|c| (90. - row(c) as f64 / 2.).clamp(-5., 80.)).collect()
 }
 
 /// Points lus d'affilée le long d'une direction. Ils tiennent à `AROUND_MID` cases du milieu du tronçon.
 const BLOCK: usize = 8;
 const AROUND_MID: usize = BLOCK / 2;
+const COARSE: usize = 8;
 
 /// Ce que l'appareil voit autour de lui, d'après le LiDAR.
 struct Horizon<'a> {
@@ -324,6 +352,9 @@ struct Horizon<'a> {
     /// Plus haut point à `AROUND_MID` cases de chaque case, avec cette même marge tout autour.
     tops: Vec<f32>,
     wide: usize,
+    /// Plus haut point de chaque carré de `COARSE` cases de `tops` : assez petit pour rester dans le cache du
+    /// processeur, il écarte à lui seul presque tous les tronçons.
+    coarse: Vec<f32>,
     /// Sinus et cosinus de chaque direction.
     ways: Vec<(f64, f64)>,
 }
@@ -346,17 +377,26 @@ impl<'a> Horizon<'a> {
             }
         }
         let ways = (0..AROUND).map(|k| (k as f64 / AROUND as f64 * TAU).sin_cos()).collect();
-        Horizon { surface, soil, tops, wide, ways }
+        let across = wide.div_ceil(COARSE);
+        let mut coarse = vec![f32::MIN; across * long.div_ceil(COARSE)];
+        for (j, row) in tops.chunks_exact(wide).enumerate() {
+            let line = &mut coarse[j / COARSE * across..][..across];
+            line.iter_mut().zip(row.chunks(COARSE)).for_each(|(c, v)| *c = v.iter().fold(*c, |m, v| m.max(*v)));
+        }
+        Horizon { surface, soil, tops, wide, coarse, ways }
     }
 
-    /// Aucun relief lu dans un tronçon centré sur ce point n'est plus haut que cela.
-    fn top(&self, x: f64, y: f64) -> Option<f64> {
+    /// Le relief lu dans un tronçon centré sur ce point peut-il dépasser, d'après `above` ?
+    fn may(&self, x: f64, y: f64, above: impl Fn(f64) -> bool) -> bool {
         let cell = |v: f64, from: f64| (v - from) / STEP + AROUND_MID as f64;
         let (i, j) = (cell(x, self.surface.x0), cell(y, self.surface.y0));
         if i < 0. || j < 0. || i as usize >= self.wide {
-            return None;
+            return false;
         }
-        self.tops.get(j as usize * self.wide + i as usize).filter(|v| **v > f32::MIN).map(|&v| v as f64)
+        let (i, j) = (i as usize, j as usize);
+        let over = |v: Option<&f32>| v.is_some_and(|&v| v > f32::MIN && above(v as f64));
+        over(self.coarse.get(j / COARSE * self.wide.div_ceil(COARSE) + i / COARSE))
+            && over(self.tops.get(j * self.wide + i))
     }
 
     /// Hauteur de la ligne de toits dans chaque direction, en degrés, vue du sol en `p`.
@@ -395,9 +435,11 @@ impl<'a> Horizon<'a> {
                 }
                 // Si le plus haut point des environs du tronçon ne dépasse pas, aucun des siens non plus.
                 let mid = (from as f64 + (BLOCK - 1) as f64 / 2.) * STEP;
-                let Some(top) = self.top(p[0] + sin * mid, p[1] + cos * mid) else { continue };
-                let rise = top - eye;
-                if rise / if rise > 0. { near } else { (from + BLOCK - 1) as f64 * STEP } > slope {
+                let above = |top: f64| {
+                    let rise = top - eye;
+                    rise / if rise > 0. { near } else { (from + BLOCK - 1) as f64 * STEP } > slope
+                };
+                if self.may(p[0] + sin * mid, p[1] + cos * mid, above) {
                     read(from, &mut slope);
                 }
             }
@@ -510,22 +552,91 @@ struct Sight {
 }
 
 type Found = HashMap<String, Candidate>;
-type Task<T> = JoinHandle<Outcome<T>>;
+/// Photos redressées pour chaque mur.
+const VIEWS: usize = 6;
 
-fn apart<T: Send + 'static>(token: Token, work: impl FnOnce() -> Result<T> + Send + 'static) -> Task<T> {
-    std::thread::spawn(move || job::run(token, work))
+/// Mur qui attend une photo, connu avant tout téléchargement. Points en longitude / latitude.
+pub struct Side {
+    pub ends: [[f64; 2]; 2],
+    /// Juste devant le milieu du mur, côté rue.
+    pub front: [f64; 2],
 }
 
-fn collect<T>(task: Task<T>) -> Result<T> {
-    match task.join() {
-        Ok(Outcome::Completed(value)) => Ok(value),
-        Ok(Outcome::Failed(e)) => Err(e.into()),
-        _ => {
-            job::check();
-            Err("interrompu".into())
+/// Place d'une photo devant un mur : distance de face, écart de côté et longueur du mur, en mètres. `None` : trop
+/// loin, trop près ou trop de biais pour le lire.
+fn facing([a, b]: [[f64; 2]; 2], front: [f64; 2], at: [f64; 2]) -> Option<[f64; 3]> {
+    let mid = [(a[0] + b[0]) / 2., (a[1] + b[1]) / 2.];
+    let length = (b[0] - a[0]).hypot(b[1] - a[1]);
+    let along = [(b[0] - a[0]) / length, (b[1] - a[1]) / length];
+    let mut out = [along[1], -along[0]];
+    if (front[0] - mid[0]) * out[0] + (front[1] - mid[1]) * out[1] < 0. {
+        out = out.map(|v| -v);
+    }
+    let d = [at[0] - mid[0], at[1] - mid[1]];
+    let (far, side) = (d[0] * out[0] + d[1] * out[1], (d[0] * along[0] + d[1] * along[1]).abs());
+    ((2.5..24.).contains(&far) && side < length / 2. + 0.8 * far).then_some([far, side, length])
+}
+
+/// Moins c'est, mieux la photo voit le mur.
+fn rank([far, side, length]: [f64; 3]) -> f64 {
+    (far - 9.).abs() + (side - length / 4.).max(0.)
+}
+
+/// Photos à télécharger : pour chaque mur, les mieux placées. Un mur n'en regarde que `VIEWS` ; dans une grande ville,
+/// c'est une photo sur cinq. Un serveur lent (`slow`) ne sert qu'aux murs que les autres laissent sans assez de vues ;
+/// passé ses `free` premières photos, données d'affilée, chacune coûte une seconde.
+/// `clear(mur, photo)` : rien ne les sépare.
+fn choose(
+    places: &[[f64; 2]],
+    slow: &[bool],
+    free: usize,
+    walls: &[Side],
+    frame: &Frame,
+    clear: &Clear,
+) -> Vec<bool> {
+    /// Quelques-unes de plus que `VIEWS` : toutes ne se recalent pas.
+    const MOST: usize = VIEWS + 4;
+    const ENOUGH: usize = 5;
+    const LEAST: usize = 2;
+    const CELL: f64 = 25.;
+    let flat: Vec<[f64; 2]> = places.iter().map(|p| frame.flat(*p)).collect();
+    let cell = |p: [f64; 2]| p.map(|v| (v / CELL).floor() as i64);
+    let mut near: HashMap<[i64; 2], Vec<usize>> = HashMap::new();
+    flat.iter().enumerate().for_each(|(k, p)| near.entry(cell(*p)).or_default().push(k));
+    let wanted = par::map(walls.len(), &|w| {
+        let wall = &walls[w];
+        let (ends, front) = (wall.ends.map(|p| frame.flat(p)), frame.flat(wall.front));
+        let reach = 24. + (ends[1][0] - ends[0][0]).hypot(ends[1][1] - ends[0][1]) + 20.;
+        let (lo, hi) = (cell(front.map(|v| v - reach)), cell(front.map(|v| v + reach)));
+        let cells = (lo[0]..=hi[0]).flat_map(|x| (lo[1]..=hi[1]).map(move |y| [x, y]));
+        let mut seen: Vec<(f64, usize)> = cells
+            .filter_map(|c| near.get(&c))
+            .flatten()
+            .filter_map(|&k| Some((rank(facing(ends, front, flat[k])?), k)))
+            .collect();
+        seen.sort_by(|a, b| slow[a.1].cmp(&slow[b.1]).then(a.0.total_cmp(&b.0)).then(a.1.cmp(&b.1)));
+        seen.into_iter().map(|s| s.1).filter(|&k| clear(w, places[k])).collect::<Vec<usize>>()
+    });
+    let mut chosen = vec![false; places.len()];
+    // Tour à tour, chaque mur réclame sa meilleure photo, sauf si celles des voisins le montrent déjà assez.
+    let mut asked = 0;
+    for views in 1..=MOST {
+        for seen in &wanted {
+            if seen.iter().filter(|&&k| chosen[k]).count() >= views {
+                continue;
+            }
+            let worth = views <= LEAST || (views <= ENOUGH && asked < free);
+            if let Some(&k) = seen.iter().find(|&&k| !chosen[k] && (!slow[k] || worth)) {
+                chosen[k] = true;
+                asked += slow[k] as usize;
+            }
         }
     }
+    chosen
 }
+
+/// Le mur de ce rang se voit-il depuis ce point ?
+pub type Clear<'a> = dyn Fn(usize, [f64; 2]) -> bool + Sync + 'a;
 
 /// Recherche des photos, lancée avant même que les bâtiments soient placés.
 /// Tout s'arrête si on l'abandonne.
@@ -560,6 +671,8 @@ impl Album {
         early: Early,
         [mns, mnt]: [&Raster; 2],
         useful: &dyn Fn([f64; 2]) -> bool,
+        walls: &[Side],
+        clear: &Clear,
         progress: Tally,
     ) -> Result<Option<Self>> {
         let Early { frame, wide, found, stop: _stop } = early;
@@ -578,6 +691,14 @@ impl Album {
         }
         let mut list: Vec<_> = kept.into_iter().collect();
         list.sort_by_key(|(k, _)| *k);
+        let places: Vec<[f64; 2]> = list.iter().map(|(_, f)| f.place).collect();
+        let burst = |f: &Candidate| net::burst(net::host_of(f.url.as_deref().unwrap_or("")));
+        let bursts: Vec<Option<usize>> = list.iter().map(|(_, f)| burst(f)).collect();
+        let slow: Vec<bool> = bursts.iter().map(Option::is_some).collect();
+        let free = bursts.into_iter().flatten().min().unwrap_or(0);
+        let chosen = choose(&places, &slow, free, walls, &frame, clear);
+        let mut rank = 0..;
+        list.retain(|_| rank.next().is_some_and(|k| chosen[k]));
         if list.is_empty() {
             return Ok(None);
         }
@@ -596,10 +717,13 @@ impl Album {
             let file = trace::time("photos : lecture ou téléchargement", || net::fetch(url, Kind::Image));
             let file = file.map_err(|_| LOST)?;
             pass(0);
-            let image = trace::time("photos : décodage", || image::load_from_memory(&file));
+            // Les toits sont dans le haut de l'image : le reste ne se décode que si une façade le demande.
+            let (part, height) = upper(&file).map_or((None, None), |(part, h)| (Some(part), Some(h)));
+            let image = trace::time("photos : décodage", || image::load_from_memory(part.as_ref().unwrap_or(&file)));
             let image = image.map_err(|_| "illisibles")?.to_rgb8();
             pass(1);
-            let roofs = trace::time("photos : ligne de toits", || skyline(&image));
+            let height = height.unwrap_or(image.height() as usize);
+            let roofs = trace::time("photos : ligne de toits", || skyline(&image, height));
             Ok(Sight { file, roofs, place: frame.flat(f.place), heading })
         };
         let settle = |s: Sight, horizon: &Horizon| -> std::result::Result<Shot, &'static str> {
@@ -750,23 +874,11 @@ impl Album {
     pub fn read(&self, wall: &Wall, shown: &dyn Fn([f64; 2], [f64; 2], f64) -> f64) -> Option<Reading> {
         let [a, b] = wall.ends.map(|p| self.frame.flat(p));
         let front = self.frame.flat(wall.front);
-        let mid = [(a[0] + b[0]) / 2., (a[1] + b[1]) / 2.];
-        let length = (b[0] - a[0]).hypot(b[1] - a[1]);
-        let along = [(b[0] - a[0]) / length, (b[1] - a[1]) / length];
-        let mut out = [along[1], -along[0]];
-        if (front[0] - mid[0]) * out[0] + (front[1] - mid[1]) * out[1] < 0. {
-            out = out.map(|v| -v);
-        }
         let mut near: Vec<(f64, usize)> = self
             .shots
             .iter()
             .enumerate()
-            .filter_map(|(k, s)| {
-                let d = [s.at[0] - mid[0], s.at[1] - mid[1]];
-                let (far, side) = (d[0] * out[0] + d[1] * out[1], (d[0] * along[0] + d[1] * along[1]).abs());
-                let good = (2.5..24.).contains(&far) && side < length / 2. + 0.8 * far;
-                good.then_some(((far - 9.).abs() + (side - length / 4.).max(0.) + s.error, k))
-            })
+            .filter_map(|(k, s)| Some((rank(facing([a, b], front, s.at)?) + s.error, k)))
             .collect();
         near.sort_by(|a, b| a.0.total_cmp(&b.0));
         // Un petit bâtiment devant ne cache que le bas : on lit ce qui dépasse, s'il en reste au moins deux étages.
@@ -777,7 +889,7 @@ impl Album {
             let enough = low <= wall.low as f64 + 0.5 || left >= 6. && left >= 0.35 * (wall.high - wall.low) as f64;
             enough.then(|| Wall { low: low as i32, ..wall.clone() })
         };
-        let seen = near.iter().filter_map(|&(_, k)| Some((k, part(k)?))).take(6);
+        let seen = near.iter().filter_map(|&(_, k)| Some((k, part(k)?))).take(VIEWS);
         let flatten = |(k, part): (usize, Wall)| {
             job::check();
             let image = self.image(k)?;
@@ -1391,5 +1503,39 @@ mod tests {
             }
         }
         assert_eq!(median(vec![]), 0.);
+    }
+
+    #[test]
+    fn chaque_mur_choisit_ses_photos() {
+        let frame = Frame { lon: 2., lat: 48., kx: 74_000. };
+        // Un mur de 10 m face au nord, une file de photos à 9 m devant lui, et d'autres derrière.
+        let wall = |x: f64| Side { ends: [[x, 0.], [x + 10., 0.]].map(|p| frame.geo(p)), front: frame.geo([x + 5., 1.]) };
+        let row = |n: usize, y: f64| (0..n).map(move |k| [k as f64 / 4., y]);
+        let places: Vec<[f64; 2]> = row(40, 9.).chain(row(40, -9.)).map(|p| frame.geo(p)).collect();
+        let pick = |slow: bool, free: usize, clear: &Clear| {
+            choose(&places, &vec![slow; places.len()], free, &[wall(0.), wall(1.)], &frame, clear)
+        };
+        let count = |c: &[bool]| c.iter().filter(|c| **c).count();
+        let all = pick(false, 0, &|_, _| true);
+        assert!(all[40..].iter().all(|c| !c), "aucune ne voit le mur par derrière");
+        assert_eq!(count(&all), VIEWS + 4, "deux murs voisins partagent les mêmes");
+        assert_eq!(count(&pick(true, 0, &|_, _| true)), 2);
+        assert_eq!(count(&pick(true, 58, &|_, _| true)), 5);
+        assert_eq!(count(&pick(false, 0, &|_, _| false)), 0);
+    }
+
+    #[test]
+    fn le_haut_d_une_photo_se_decode_seul() {
+        let image = RgbImage::from_fn(720, 360, |x, y| image::Rgb([(x / 3) as u8, (y / 2) as u8, 90]));
+        let mut file = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut file, 90).encode_image(&image).unwrap();
+        let whole = image::load_from_memory(&file).unwrap().to_rgb8();
+        let (part, height) = upper(&file).unwrap();
+        let part = image::load_from_memory(&part).unwrap().to_rgb8();
+        assert!(height == 360 && part.height() < 250);
+        let read = part.width() as usize * 3 * (LOWEST + 1);
+        assert!(part.as_raw()[..read] == whole.as_raw()[..read]);
+        assert_eq!(skyline(&part, height), skyline(&whole, height));
+        assert!(upper(b"\x89PNG\r\n\x1a\n").is_none() && upper(&file[..12]).is_none());
     }
 }

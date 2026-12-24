@@ -6,6 +6,7 @@
 //! 4. choix du bloc, avec des transitions groupées plutôt qu'un semis au hasard.
 
 use crate::ign::{self, Bounds};
+use crate::job::{self, CancelOnDrop, Task, Token};
 use crate::palette::{self, Block, Catalog, Lab};
 /// Parallélisation des boucles indépendantes (projection, teintes, ombres…).
 use crate::par;
@@ -33,6 +34,8 @@ pub struct Site<'a> {
     pub slope: &'a [f64],
     pub surface: &'a [Option<f64>],
     pub built: &'a [bool],
+    /// Pas de LiDAR HD ici : hauteurs d'un relevé ancien, très bruité sur l'eau.
+    pub coarse: &'a [bool],
 }
 
 impl Site<'_> {
@@ -724,21 +727,42 @@ fn label((role, cover): Kind) -> &'static str {
     }
 }
 
-pub fn paint(site: &Site, catalog: &Catalog, report: Report) -> Result<Paint> {
+/// Tout ce que demande le sol, dès que l'emprise est connue : ces serveurs répondent pendant qu'on attend le relief.
+/// Tout s'arrête si on l'abandonne.
+pub struct Early {
+    photo: Task<ign::Picture>,
+    cosia: Task<ign::Picture>,
+    map: Task<Map>,
+    fields: Task<Vec<ign::Footprint>>,
+    water: water::Early,
+    stop: CancelOnDrop,
+}
+
+impl Early {
+    pub fn start(b: Bounds) -> Early {
+        let stop = CancelOnDrop(Token::child());
+        let token = || stop.0.clone();
+        Early {
+            photo: job::apart(token(), move || ign::picture("ORTHOIMAGERY.ORTHOPHOTOS", b, 0.2)),
+            cosia: job::apart(token(), move || ign::land_cover(b)),
+            map: job::apart(token(), move || Ok(maps(b))),
+            fields: job::apart(token(), move || ign::buildings("RPG.2024:parcelles_graphiques", b)),
+            water: water::Early::start(b, &stop.0),
+            stop,
+        }
+    }
+}
+
+pub fn paint(site: &Site, catalog: &Catalog, early: Early, report: Report) -> Result<Paint> {
     let n = site.geo.len();
     let field = Field { w: site.width, l: n / site.width };
     let names = ["photo aérienne", "nature du sol", "routes", "cultures"];
     let wait = Waiting::new(report, "Téléchargement du sol", &names);
-    let (photo, cosia, map, declared) = std::thread::scope(|s| {
-        let photo =
-            par::spawn(s, || wait.track(names[0], || ign::picture("ORTHOIMAGERY.ORTHOPHOTOS", site.bounds, 0.2)));
-        let cosia = par::spawn(s, || wait.track(names[1], || ign::land_cover(site.bounds)));
-        let ways = par::spawn(s, || wait.track(names[2], || maps(site.bounds)));
-        let layer = "RPG.2024:parcelles_graphiques";
-        let fields =
-            par::spawn(s, || wait.track(names[3], || ign::buildings(layer, site.bounds).map_err(|e| e.to_string())));
-        (par::join(photo), par::join(cosia), par::join(ways), par::join(fields))
-    });
+    let Early { photo, cosia, map, fields, water: pools, stop: _stop } = early;
+    let photo = wait.track(names[0], || job::collect(photo));
+    let cosia = wait.track(names[1], || job::collect(cosia));
+    let map = wait.track(names[2], || job::collect(map))?;
+    let declared = wait.track(names[3], || job::collect(fields));
     let (photo, cosia) = (photo?, cosia?);
     let Map { mut ways, walls, trees: inventory, crossings, shops, lawns, strips, plan, mut warnings } = map;
 
@@ -772,20 +796,22 @@ pub fn paint(site: &Site, catalog: &Catalog, report: Report) -> Result<Paint> {
     });
 
     let blank: Vec<bool> = legend.iter().map(|c| c.is_some_and(ign::Picture::is_blank)).collect();
-    let sea = water::sea(site, &blank, scale);
+    let sea = water::sea(site, &field, &blank, scale);
     classes.iter_mut().zip(&sea).filter(|(_, wet)| **wet).for_each(|(c, _)| *c = Role::Water);
     let hints: Vec<Hint> = classes
         .iter()
-        .map(|c| match c {
+        .enumerate()
+        .map(|(i, c)| match c {
+            Role::Water if sea[i] => Hint::Sea,
             Role::Water => Hint::Water,
             Role::Swimming => Hint::Swimming,
             Role::Built | Role::Paved => Hint::Hard,
             _ => Hint::Natural,
         })
         .collect();
-    let water = water::find(site, &field, &hints, scale, report)?;
+    let water = water::find(site, &field, &hints, scale, pools, report)?;
     let dry: Vec<bool> =
-        (0..n).map(|i| water.cells[i].is_none() && matches!(hints[i], Hint::Water | Hint::Swimming)).collect();
+        (0..n).map(|i| water.cells[i].is_none() && matches!(hints[i], Hint::Water | Hint::Sea | Hint::Swimming)).collect();
     water::spread(&mut classes, &dry, &field);
 
     ways.iter_mut().for_each(|w| w.half *= scale);
@@ -1023,9 +1049,13 @@ pub fn paint(site: &Site, catalog: &Catalog, report: Report) -> Result<Paint> {
             |k: usize| [site.geo[east + 1][k] - site.geo[east][k], site.geo[south + field.w][k] - site.geo[south][k]];
         let (u, v) = (step(0), step(1));
         let mut sum = [0.; 3];
+        // À l'échelle d'un bloc, la projection est une droite, au centième de micron près.
+        let [lon, lat] = site.geo[i];
+        let [mx, my] = ign::mercator(lon, lat);
+        let (kx, ky) = (ign::mercator(1., 0.)[0], ign::mercator(1., 0.)[0] / lat.to_radians().cos());
         for a in 0..25 {
             let (dx, dz) = ((a % 5) as f64 / 5. - 0.4, (a / 5) as f64 / 5. - 0.4);
-            let p = photo.sample(site.geo[i][0] + dx * u[0] + dz * u[1], site.geo[i][1] + dx * v[0] + dz * v[1])?;
+            let p = photo.at([mx + kx * (dx * u[0] + dz * u[1]), my + ky * (dx * v[0] + dz * v[1])])?;
             (0..3).for_each(|k| sum[k] += palette::linear(p[k]) / 25.);
         }
         Some(sum)

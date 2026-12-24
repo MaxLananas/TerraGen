@@ -39,7 +39,7 @@ pub struct Footprint {
     pub props: Value,
 }
 
-fn mercator(lon: f64, lat: f64) -> [f64; 2] {
+pub fn mercator(lon: f64, lat: f64) -> [f64; 2] {
     [EARTH * lon.to_radians(), EARTH * lat.to_radians().tan().asinh()]
 }
 
@@ -265,9 +265,9 @@ pub fn lidar(kind: &str, b: Bounds, margin: f64) -> Result<Raster> {
 }
 
 /// Même grille d'après les relevés précédents, moins précis, pour les endroits que le LiDAR HD n'a pas encore.
-pub fn older(kind: &str, b: Bounds) -> Result<Raster> {
+pub fn older(kind: &str, b: Bounds, margin: f64) -> Result<Raster> {
     let layer = if kind == "MNS" { ".MNS" } else { "" };
-    grid(&format!("ELEVATION.ELEVATIONGRIDCOVERAGE.HIGHRES{layer}"), b, 0.)
+    grid(&format!("ELEVATION.ELEVATIONGRIDCOVERAGE.HIGHRES{layer}"), b, margin)
         .map_err(|e| format!("ancien {kind} : {e}").into())
 }
 
@@ -359,16 +359,39 @@ impl Picture {
     }
 
     pub fn sample(&self, lon: f64, lat: f64) -> Option<[u8; 3]> {
-        let [mx, my] = mercator(lon, lat);
+        self.at(mercator(lon, lat))
+    }
+
+    /// `sample`, d'une position déjà projetée par `mercator`.
+    pub fn at(&self, [mx, my]: [f64; 2]) -> Option<[u8; 3]> {
         let (x, y) = ((mx - self.x0) / self.px, (self.y1 - my) / self.px);
         (x >= 0. && y >= 0.).then(|| self.image.get_pixel_checked(x as u32, y as u32).map(|p| p.0))?
     }
 }
 
+/// Au bord d'un trou, le serveur mélange l'altitude et sa valeur « rien », très négative.
+fn known(height: f32) -> bool {
+    (-60. ..9000.).contains(&height)
+}
+
 impl Raster {
+    /// Bouche les trous avec `old`, grille de même emprise. Au bord de la mer, l'ancien relevé plonge à -40 m :
+    /// aucun terrain de France n'est si bas.
+    pub fn fill(&mut self, old: &Raster) {
+        if (self.width, self.height) != (old.width, old.height) {
+            return;
+        }
+        let empty = self.data.iter_mut().zip(&old.data).filter(|(v, _)| !known(**v));
+        empty.for_each(|(v, &old)| *v = if old < -6. { f32::MIN } else { old });
+    }
+
     /// Altitude interpolée, `None` hors de la grille ou sans donnée.
     pub fn sample(&self, lon: f64, lat: f64) -> Option<f64> {
-        let [mx, my] = mercator(lon, lat);
+        self.at(mercator(lon, lat))
+    }
+
+    /// `sample`, d'une position déjà projetée par `mercator`.
+    pub fn at(&self, [mx, my]: [f64; 2]) -> Option<f64> {
         let (x, y) = ((mx - self.x0) / self.px - 0.5, (self.y1 - my) / self.px - 0.5);
         if x < 0. || y < 0. || x >= (self.width - 1) as f64 || y >= (self.height - 1) as f64 {
             return None;
@@ -376,9 +399,8 @@ impl Raster {
         let (i, j) = (x as usize, y as usize);
         let (fx, fy) = (x.fract(), y.fract());
         let at = |i: usize, j: usize| {
-            let v = self.data[j * self.width + i] as f64;
-            // Au bord d'un trou, le serveur mélange l'altitude et sa valeur « rien », très négative.
-            (-60. ..9000.).contains(&v).then_some(v)
+            let v = self.data[j * self.width + i];
+            known(v).then_some(v as f64)
         };
         let top = at(i, j)? * (1. - fx) + at(i + 1, j)? * fx;
         let bottom = at(i, j + 1)? * (1. - fx) + at(i + 1, j + 1)? * fx;

@@ -31,7 +31,7 @@ fn main() -> Result<()> {
     println!("murs, hauteur visible : {heights:?}");
     println!("dégradé : {:?}", scene.masonry.iter().map(|&m| &scene.surfaces[m as usize]).collect::<Vec<_>>());
     let start = std::time::Instant::now();
-    minecraft::mesh(&reg, std::path::Path::new(&args[0].replace(".png", ".schem")), &|_, _| {})?;
+    minecraft::mesh(&reg, std::path::Path::new(&args[0].replace(".png", ".schem")), 1, &|_, _| {})?;
     println!("aperçu 3D : {:.1} s", start.elapsed().as_secs_f64());
     let mut count: BTreeMap<u16, usize> = BTreeMap::new();
     let mut slabs: BTreeMap<&String, usize> = BTreeMap::new();

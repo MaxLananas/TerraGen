@@ -101,6 +101,14 @@ fn int(v: Option<&Value>) -> Option<i64> {
     }
 }
 
+/// Same without a copy: block data can be hundreds of megabytes.
+fn raw_bytes(v: Option<&Value>) -> Option<&[i8]> {
+    match v? {
+        Value::ByteArray(a) => Some(a),
+        _ => None,
+    }
+}
+
 fn bytes(v: Option<&Value>) -> Option<Vec<u8>> {
     match v? {
         Value::ByteArray(a) => Some(a.iter().map(|b| *b as u8).collect()),
@@ -156,7 +164,7 @@ fn state_from_compound(v: &Value, reg: &Registry) -> u32 {
     reg.state_id(&name, props)
 }
 
-fn read_varints(data: &[u8], count: usize) -> Vec<u32> {
+fn read_varints(data: &[i8], count: usize) -> Vec<u32> {
     // Dimensions annoncées par le fichier : jamais plus de valeurs que d'octets.
     let mut out = Vec::with_capacity(count.min(data.len()));
     let mut i = 0;
@@ -164,7 +172,7 @@ fn read_varints(data: &[u8], count: usize) -> Vec<u32> {
         let mut value: u32 = 0;
         let mut shift = 0;
         loop {
-            let b = data[i];
+            let b = data[i] as u8;
             i += 1;
             value |= ((b & 0x7f) as u32) << shift;
             shift += 7;
@@ -272,8 +280,8 @@ fn sponge(s: &Value, reg: &Registry, ex: &mut Extra) -> Result<(String, Vec<(i32
     let h = int(get(s, "Height")).unwrap_or(0) as i32 & 0xffff;
     let l = int(get(s, "Length")).unwrap_or(0) as i32 & 0xffff;
     let (palette, data) = match get(s, "Blocks") {
-        Some(b @ Value::Compound(_)) => (get(b, "Palette"), bytes(get(b, "Data"))),
-        _ => (get(s, "Palette"), bytes(get(s, "BlockData"))),
+        Some(b @ Value::Compound(_)) => (get(b, "Palette"), raw_bytes(get(b, "Data"))),
+        _ => (get(s, "Palette"), raw_bytes(get(s, "BlockData"))),
     };
     let Some(Value::Compound(pal)) = palette else { bail!("missing block palette") };
     let mut ids = vec![0u32; pal.len().max(1)];
@@ -290,10 +298,11 @@ fn sponge(s: &Value, reg: &Registry, ex: &mut Extra) -> Result<(String, Vec<(i32
     }
     let data = data.ok_or_else(|| anyhow!("missing block data"))?;
     let n = w as usize * h as usize * l as usize;
-    let vals = read_varints(&data, n);
+    let vals = read_varints(data, n);
     let mut out = Vec::new();
+    // ids by rank; the map is only for palettes with gaps
     for (i, v) in vals.iter().enumerate() {
-        let gid = *map.get(v).unwrap_or(&0);
+        let gid = ids.get(*v as usize).copied().unwrap_or_else(|| *map.get(v).unwrap_or(&0));
         if gid == 0 {
             continue;
         }
@@ -302,13 +311,13 @@ fn sponge(s: &Value, reg: &Registry, ex: &mut Extra) -> Result<(String, Vec<(i32
     }
     // biomes: v3 { Palette, Data } per block, v2 BiomePalette / BiomeData per column
     let (bpal, bdata, per_block) = match get(s, "Biomes") {
-        Some(b @ Value::Compound(_)) => (get(b, "Palette"), bytes(get(b, "Data")), true),
-        _ => (get(s, "BiomePalette"), bytes(get(s, "BiomeData")), false),
+        Some(b @ Value::Compound(_)) => (get(b, "Palette"), raw_bytes(get(b, "Data")), true),
+        _ => (get(s, "BiomePalette"), raw_bytes(get(s, "BiomeData")), false),
     };
     if let (Some(Value::Compound(bp)), Some(bd)) = (bpal, bdata) {
         let names: HashMap<u32, u16> = bp.iter().filter_map(|(k, v)| int(Some(v)).map(|i| (i as u32, reg.biome_id(k)))).collect();
         let count = if per_block { n } else { w as usize * l as usize };
-        for (i, v) in read_varints(&bd, count).iter().enumerate() {
+        for (i, v) in read_varints(bd, count).iter().enumerate() {
             let Some(&b) = names.get(v) else { continue };
             let i = i as i32;
             if per_block {

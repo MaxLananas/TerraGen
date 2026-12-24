@@ -368,8 +368,9 @@ impl Chunk {
 
     #[inline]
     pub fn section(&self, sy: i32) -> Option<&Section> {
-        // few sections: linear search
-        self.sections.iter().find(|s| s.y == sy)
+        // usually no gap between sections; else few of them: linear search
+        let guess = self.sections.get(sy.wrapping_sub(self.sections.first()?.y) as usize);
+        guess.filter(|s| s.y == sy).or_else(|| self.sections.iter().find(|s| s.y == sy))
     }
 
     /// Local x,z coordinates ∈ [0,16), absolute y

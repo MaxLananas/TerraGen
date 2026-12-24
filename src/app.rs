@@ -5,7 +5,7 @@ use crate::job::{Outcome, Token};
 use crate::map::{Layer, Map, Marker};
 use crate::photo::Stats;
 use crate::progress::{self, PHOTOS, Report};
-use crate::{Result, build, ign, job, minecraft, net, palette, paths, schem, trace};
+use crate::{Result, build, ign, job, minecraft, net, palette, paths, schem, sketch, trace};
 use eframe::egui::{self, Color32, RichText};
 use mc_exporter::preview::{self, Camera, PreviewMesh};
 use mc_exporter::registry::Registry;
@@ -15,8 +15,6 @@ use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-/// Surface au-delà de laquelle l'aperçu 3D risque de saturer la mémoire.
-const PREVIEW_COLUMNS: usize = 1600 * 1600;
 
 /// Limites de hauteur d'un monde sans datapack.
 const VANILLA: (i32, i32) = (-64, 319);
@@ -57,6 +55,7 @@ impl Clock {
             return;
         }
         if let Some((last, start)) = self.current.replace((step.to_string(), Instant::now())) {
+            trace::record(&format!("étape : {last}"), start.elapsed().as_secs_f64(), 0, true);
             if last.starts_with("Téléchargement") {
                 self.network += start.elapsed().as_secs_f64();
             }
@@ -88,7 +87,7 @@ pub fn generate(
     report("Écriture du .schem", "");
     let (y0, y1) = scene.y_range();
     let mut data = Vec::new();
-    schem::write(&scene, reg.and_then(|r| r.assets.jar_data_version()), &mut data)?;
+    trace::time("écriture", || schem::write(&scene, reg.and_then(|r| r.assets.jar_data_version()), &mut data))?;
     // Dernière occasion d'annuler : le fichier précédent reste intact.
     job::check();
     net::save(path, &data)?;
@@ -104,7 +103,14 @@ pub fn generate(
         warnings.push(format!("{} emprise(s) ignorée(s) : moins de 1,5 m de haut sur le LiDAR.", scene.ignored));
     }
     let clock = clock.into_inner().unwrap_or_else(PoisonError::into_inner);
-    let asked = trace::take().iter().filter(|(k, _)| k.starts_with("attente")).map(|(_, s)| s.count).sum::<usize>();
+    let spent = trace::take();
+    // `TERRAGEN_TEMPS=1` : où est passé le temps.
+    if std::env::var_os("TERRAGEN_TEMPS").is_some() {
+        for (name, s) in &spent {
+            eprintln!("TEMPS {:8.2} s, {:6} fois, max {:6.2} s  {name}", s.seconds, s.count, s.longest);
+        }
+    }
+    let asked = spent.iter().filter(|(k, _)| k.starts_with("attente")).map(|(_, s)| s.count).sum::<usize>();
     let run = Run {
         seconds: start.elapsed().as_secs_f64(),
         network: clock.network,
@@ -396,14 +402,11 @@ impl App {
             let path = paths::cache_dir().join("dernier.schem");
             let reg = minecraft::find_jar().map(|jar| registry_of(send, &registry, &jar)).transpose()?;
             let report = |step: &str, detail: &str| send(Message::Step(step.into(), detail.into()));
-            let mut generated = generate(&zone, y_offset, reg.as_deref(), &path, trees, &report)?;
-            let preview = generated.size[0] * generated.size[2] <= PREVIEW_COLUMNS;
-            if !preview {
-                generated.warnings.push("Zone très grande : pas d'aperçu 3D, le .schem est complet.".into());
-            }
+            let generated = generate(&zone, y_offset, reg.as_deref(), &path, trees, &report)?;
+            let shrink = sketch::factor(generated.size[0], generated.size[2]);
             send(Message::Generated(generated));
-            match reg.filter(|_| preview) {
-                Some(reg) => show_mesh(send, &reg, &path),
+            match reg {
+                Some(reg) => show_mesh(send, &reg, &path, shrink),
                 None => Ok(()),
             }
         });
@@ -516,7 +519,7 @@ impl App {
             ui.colored_label(ORANGE, format!("{doubts} hauteur(s) à vérifier, cerclées en orange sur la carte."));
         }
         ui.add_space(6.);
-        let path = r.path.clone();
+        let (path, size) = (r.path.clone(), r.size);
         if ui.add_enabled(!busy && self.saving.is_none(), egui::Button::new("Enregistrer le .schem…")).clicked() {
             self.save(&ctx);
         }
@@ -536,9 +539,10 @@ impl App {
             ui.label("Minecraft n'est pas installé ici : l'aperçu 3D a besoin de ses textures.");
             if ui.add_enabled(!busy, egui::Button::new("Télécharger depuis Mojang (environ 45 Mo)")).clicked() {
                 let registry = self.registry.clone();
+                let shrink = sketch::factor(size[0], size[2]);
                 self.start(&ctx, "Téléchargement de Minecraft", move |send| {
                     let jar = minecraft::download_jar()?;
-                    show_mesh(send, &*registry_of(send, &registry, &jar)?, &path)
+                    show_mesh(send, &*registry_of(send, &registry, &jar)?, &path, shrink)
                 });
             }
         }
@@ -558,9 +562,9 @@ fn registry_of(
     Ok(slot.insert(minecraft::load_registry(jar)?).clone())
 }
 
-fn show_mesh(send: &(dyn Fn(Message) + Sync), reg: &Registry, path: &Path) -> Result<()> {
+fn show_mesh(send: &(dyn Fn(Message) + Sync), reg: &Registry, path: &Path, shrink: usize) -> Result<()> {
     let report = |step: &str, detail: &str| send(Message::Step(step.into(), detail.into()));
-    send(Message::Mesh(minecraft::mesh(reg, path, &report)?));
+    send(Message::Mesh(minecraft::mesh(reg, path, shrink, &report)?));
     Ok(())
 }
 
@@ -586,6 +590,11 @@ impl eframe::App for App {
                 });
                 if self.view_3d {
                     ui.separator();
+                    let shrink = self.result.as_ref().map_or(1, |g| sketch::factor(g.size[0], g.size[2]));
+                    if shrink > 1 {
+                        ui.label(format!("Zone immense : 1 cube = {shrink} × {shrink} × {shrink} blocs."))
+                            .on_hover_text("Seul l'aperçu est simplifié, le .schem contient tous les blocs.");
+                    }
                     ui.weak("Glisser : tourner. Clic droit : déplacer. Molette : zoomer. Double-clic : recentrer.");
                 }
             });

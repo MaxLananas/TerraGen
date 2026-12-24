@@ -25,6 +25,8 @@ VUE_HAUT=9 ./target/release/examples/vue <in.schem> <out.png> 200 30 6
 ./target/release/examples/flore
 # Garde chaque façade redressée avec ce qui y a été lu
 TERRAGEN_FACADES=<dossier existant> ./target/release/terragen gen ...
+# Où passe le temps, étape par étape et serveur par serveur
+TERRAGEN_TEMPS=1 ./target/release/terragen gen ...
 ```
 
 Zones de référence :
@@ -51,6 +53,7 @@ Zones de référence :
 | `src/estimate.rs`, `trace.rs` | durée probable d'une zone, mesures |
 | `src/projection.rs` | projection BTE, portée de Terra++ |
 | `src/schem.rs`, `gzip.rs` | écriture du `.schem`, compression |
+| `src/sketch.rs` | modèle réduit du `.schem`, pour l'aperçu 3D des zones immenses |
 | `src/app.rs`, `map.rs` | interface, carte |
 | `crates/mc-exporter` | copie du dépôt MC Exporter (modèles de blocs, aperçu 3D) |
 
@@ -76,7 +79,9 @@ Zones de référence :
 - Overpass refuse les demandes rapprochées, d'où les relances espacées dans `ign::openstreetmap`.
 - L'IGN renvoie parfois ses erreurs en XML avec un code 200, et laisse parfois une image deux minutes sans réponse.
 - `panoramax.openstreetmap.fr` admet une soixantaine de photos d'affilée, puis une par seconde : c'est ce qui dure le plus à froid.
+- D'où `photo::choose` : les photos se choisissent mur par mur avant le téléchargement. Ne pas tout redemander.
 - Un fil se lance avec `par::spawn`, sinon l'annulation ne l'atteint pas ; pas de `job::check` sous verrou.
+- Pas de LiDAR HD partout (Belle-Île par exemple) : l'ancien relief est fusionné dans les mêmes grilles, mais il est faux de plusieurs mètres sur l'eau. Là (`Site::coarse`), c'est CoSIA qui situe la mer.
 - `Scene::y_range` doit couvrir tout nouveau bloc ajouté.
 - Hors de la sélection, le `.schem` contient de l'air : le collage se fait avec `//paste -o -a`, sinon l'air efface les alentours.
 

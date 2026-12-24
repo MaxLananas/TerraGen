@@ -499,6 +499,17 @@ impl Town<'_> {
             })
         };
         let settled: Vec<(&Seen, Lab)> = seen.iter().map(|s| (s, settle(s))).collect();
+        // Une maison orange vif dans une rue beige est la seule de sa couleur : ses voisines ne l'imitent pas.
+        let lent: Vec<&(&Seen, Lab)> = settled
+            .iter()
+            .filter(|(s, c)| {
+                let near: Vec<_> =
+                    settled.iter().filter(|(o, _)| o.id != s.id && away(o.at, s.at) < 90 * 90).collect();
+                let alike = near.iter().filter(|(_, d)| (c[1] - d[1]).hypot(c[2] - d[2]) < 3.).count();
+                // Avec trop peu de photos autour, rien ne dit qu'elle est isolée : ce peut être une ville de brique.
+                c[1].hypot(c[2]) < 8. || near.len() < 4 || alike >= 2
+            })
+            .collect();
         let color = |id: usize| -> Lab {
             let Some(shell) = &shells[id] else { return [0.; 3] };
             if let Some(own) = settled.iter().find(|s| s.0.id == id) {
@@ -508,8 +519,8 @@ impl Town<'_> {
             let at = self.place(members[id][0]);
             let made = make(id).filter(|m| ('1'..='6').contains(m));
             let same = |o: usize| made.is_some() && make(o) == made;
-            let far = |s: &&(&Seen, Lab)| away(s.0.at, at) * if same(s.0.id) { 1 } else { 4 };
-            let next = settled.iter().min_by_key(far).filter(|s| far(s) < 90 * 90 && !shell.unique);
+            let far = |s: &&&(&Seen, Lab)| away(s.0.at, at) * if same(s.0.id) { 1 } else { 4 };
+            let next = lent.iter().min_by_key(far).filter(|s| far(s) < 90 * 90 && !shell.unique);
             let alike: Vec<Lab> = settled.iter().filter(|s| same(s.0.id)).map(|s| s.1).collect();
             if let Some(next) = next {
                 return next.1;
@@ -992,7 +1003,7 @@ fn level(v: &[i32], price: i32) -> Vec<i32> {
 }
 
 /// Contour débarrassé des décrochements de moins de `slack` blocs (Douglas-Peucker sur un anneau).
-fn simplify(ring: &[[f64; 2]], slack: f64) -> Vec<[f64; 2]> {
+pub fn simplify(ring: &[[f64; 2]], slack: f64) -> Vec<[f64; 2]> {
     fn keep(p: &[[f64; 2]], slack: f64, out: &mut Vec<[f64; 2]>) {
         let (a, b) = (p[0], p[p.len() - 1]);
         let (dx, dz) = (b[0] - a[0], b[1] - a[1]);

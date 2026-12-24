@@ -163,6 +163,32 @@ pub fn encode(scene: &Scene, version: Option<i32>) -> Result<Vec<u8>> {
     Ok(n.0)
 }
 
+/// Fichier minimal, sans compression ni position : le modèle réduit de l'aperçu.
+pub fn plain([width, height, length]: [usize; 3], palette: &[String], blocks: &[u16]) -> Result<Vec<u8>> {
+    let size = blocks.iter().map(|&b| if b > 127 { 2 } else { 1 }).sum::<usize>();
+    let mut n = Nbt(Vec::with_capacity(size + (1 << 16)));
+    n.tag(10, "Schematic")?;
+    n.int("Version", 2)?;
+    n.short("Width", width)?;
+    n.short("Height", height)?;
+    n.short("Length", length)?;
+    n.tag(10, "Palette")?;
+    for (k, state) in palette.iter().enumerate() {
+        n.int(state, k as i32)?;
+    }
+    n.end()?;
+    n.tag(7, "BlockData")?;
+    n.0.write_all(&i32::try_from(size)?.to_be_bytes())?;
+    for &b in blocks {
+        match b {
+            b if b > 127 => n.0.extend([b as u8 | 128, (b >> 7) as u8]),
+            b => n.0.push(b as u8),
+        }
+    }
+    n.end()?;
+    Ok(n.0)
+}
+
 /// Couches calculées avant d'être écrites.
 const BATCH: usize = 64;
 

@@ -2,6 +2,7 @@
 
 use crate::progress::Report;
 use crate::net::{self, Kind};
+use crate::sketch::{self, Look};
 use crate::{Result, job, paths};
 use mc_exporter::mesh::{ExportOptions, Progress, Selection, build_mesh};
 use mc_exporter::preview::PreviewMesh;
@@ -54,11 +55,39 @@ impl Drop for Finish<'_> {
     }
 }
 
-/// Relit le `.schem` exporté et le maille avec les vrais modèles de blocs.
-pub fn mesh(reg: &Registry, path: &Path, report: Report) -> Result<Arc<PreviewMesh>> {
-    const STEP: &str = "Aperçu 3D";
-    report(STEP, "relecture du .schem");
-    let s = schem::load(path, reg)?;
+const STEP: &str = "Aperçu 3D";
+
+/// Modèle réduit de `path`, rangé à côté : une zone immense ne tiendrait pas en mémoire bloc par bloc.
+fn reduced(reg: &Registry, path: &Path, k: usize, report: Report) -> Result<PathBuf> {
+    let look = |state: &str| {
+        let (name, props) = schem::parse_state_string(state);
+        let geom = reg.geom(reg.state_id(&name, props));
+        match () {
+            _ if geom.air => Look::Air,
+            _ if name == "minecraft:black_concrete" => Look::Behind,
+            _ if geom.full || name == "minecraft:water" => Look::Full,
+            _ => Look::Light,
+        }
+    };
+    let tell = |part: f64| report(STEP, &format!("modèle réduit {k} fois, {:.0} %", 100. * part));
+    let file = std::io::BufReader::with_capacity(1 << 20, std::fs::File::open(path)?);
+    let file = std::io::BufReader::with_capacity(1 << 20, flate2::read::MultiGzDecoder::new(file));
+    let small = path.with_extension("apercu.schem");
+    net::save(&small, &sketch::shrink(file, k, &look, &tell)?.encode()?)?;
+    Ok(small)
+}
+
+/// Relit le `.schem` exporté, réduit `k` fois, et le maille avec les vrais modèles de blocs.
+pub fn mesh(reg: &Registry, path: &Path, k: usize, report: Report) -> Result<Arc<PreviewMesh>> {
+    let s = if k > 1 {
+        let small = reduced(reg, path, k, report)?;
+        let s = schem::load(&small, reg);
+        let _ = std::fs::remove_file(small);
+        s?
+    } else {
+        report(STEP, "relecture du .schem");
+        schem::load(path, reg)?
+    };
     job::check();
     let sel = Selection { x0: 0, y0: 0, z0: 0, x1: s.size[0] - 1, y1: s.size[1] - 1, z1: s.size[2] - 1 };
     let opts = ExportOptions {

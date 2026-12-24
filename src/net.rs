@@ -78,10 +78,15 @@ fn quota(host: &str) -> Option<(f64, f64)> {
     (host == "panoramax.openstreetmap.fr").then_some((58., 1.))
 }
 
-/// Silence au bout duquel une demande est envoyée une seconde fois. L'IGN répond en quelques secondes, mais laisse
+/// Téléchargements que ce serveur donne d'affilée ; `None` s'il ne les compte pas.
+pub fn burst(host: &str) -> Option<usize> {
+    quota(host).map(|q| q.0 as usize)
+}
+
+/// Silence au bout duquel une demande est envoyée une seconde fois. L'IGN répond en une ou deux secondes, mais laisse
 /// parfois une image deux minutes sans réponse alors que les autres arrivent.
 fn silence(host: &str) -> Option<Duration> {
-    (host == "data.geopf.fr").then_some(Duration::from_secs(12))
+    (host == "data.geopf.fr").then_some(Duration::from_secs(5))
 }
 
 /// Rythme accepté par un serveur : ralenti à chaque refus, repris peu à peu.

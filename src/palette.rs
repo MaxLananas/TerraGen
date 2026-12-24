@@ -7,6 +7,7 @@ use mc_exporter::assets::Texture;
 use mc_exporter::registry::{Dir, Registry};
 use std::fs::File;
 use std::io::BufReader;
+use std::sync::LazyLock;
 
 /// Couleur perceptuelle OKLab, sur une échelle 0-100.
 pub type Lab = [f64; 3];
@@ -70,8 +71,14 @@ pub fn oklab(rgb: [f64; 3]) -> Lab {
 }
 
 pub fn linear(v: u8) -> f64 {
-    let c = v as f64 / 255.;
-    if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+    // Lue des dizaines de millions de fois, pour 256 valeurs possibles.
+    static TABLE: LazyLock<[f64; 256]> = LazyLock::new(|| {
+        std::array::from_fn(|v| {
+            let c = v as f64 / 255.;
+            if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+        })
+    });
+    TABLE[v as usize]
 }
 
 /// Inverse d'`oklab`, borné aux couleurs affichables.

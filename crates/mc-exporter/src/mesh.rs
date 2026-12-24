@@ -210,9 +210,35 @@ struct PlaneKey {
     group: (i32, i32),
 }
 
+/// Loaded chunks by position: a neighbour lookup per face is too many for a hash map.
+struct Grid<'a> {
+    x0: i32,
+    z0: i32,
+    w: usize,
+    chunks: Vec<Option<&'a Chunk>>,
+}
+
+impl<'a> Grid<'a> {
+    fn new(all: &'a HashMap<(i32, i32), Arc<Chunk>>, x0: i32, z0: i32, x1: i32, z1: i32) -> Self {
+        let w = (x1 - x0 + 1) as usize;
+        let chunks = (z0..=z1).flat_map(|z| (x0..=x1).map(move |x| all.get(&(x, z)).map(|c| &**c))).collect();
+        Grid { x0, z0, w, chunks }
+    }
+
+    #[inline]
+    fn get(&self, x: i32, z: i32) -> Option<&'a Chunk> {
+        let (x, z) = ((x - self.x0) as usize, (z - self.z0) as usize);
+        if x < self.w { self.chunks.get(z.checked_mul(self.w)? + x).copied().flatten() } else { None }
+    }
+}
+
 struct Ctx<'a> {
-    chunks: &'a HashMap<(i32, i32), Arc<Chunk>>,
+    chunks: Grid<'a>,
     geoms: &'a [Arc<BlockGeom>],
+    /// by state: faces that hide what is behind them, one bit per direction
+    hides: Vec<u8>,
+    /// by state: nothing left to draw once its six neighbours hide it
+    plain: Vec<bool>,
     remap: &'a [u32],
     sel: Selection,
     opts: &'a ExportOptions,
@@ -303,7 +329,7 @@ fn compute_reach(ctx: &Ctx) -> Option<Reach> {
 impl Ctx<'_> {
     #[inline]
     fn get(&self, x: i32, y: i32, z: i32) -> u32 {
-        match self.chunks.get(&(x >> 4, z >> 4)) {
+        match self.chunks.get(x >> 4, z >> 4) {
             Some(c) => self.remap[c.block((x & 15) as usize, y, (z & 15) as usize) as usize],
             None => 0,
         }
@@ -437,9 +463,11 @@ fn fluid_kind(g: &BlockGeom) -> u8 {
 
 fn mesh_column(ctx: &Ctx, cx: i32, cz: i32) -> Partial {
     let mut out = Partial::default();
-    let Some(chunk) = ctx.chunks.get(&(cx, cz)) else { return out };
+    let Some(chunk) = ctx.chunks.get(cx, cz) else { return out };
     let group = if ctx.opts.obj_per_chunk { (cx, cz) } else { (0, 0) };
     let plains = ctx.reg.biome_colors(0);
+    // last biome looked up: nearly always the same one again
+    let mut known = (0, plains);
     let y_top = chunk.max_y().min(ctx.sel.y1);
     for lz in 0..16 {
         let z = cz * 16 + lz;
@@ -456,6 +484,14 @@ fn mesh_column(ctx: &Ctx, cx: i32, cz: i32) -> Partial {
                 if id == 0 {
                     continue;
                 }
+                // underground, by far the most common case
+                let hidden = |d: &Dir| {
+                    let v = d.vec();
+                    ctx.hides[ctx.neighbor(x + v[0], y + v[1], z + v[2]) as usize] >> d.opposite() as u8 & 1 == 1
+                };
+                if ctx.plain[id as usize] && crate::registry::DIRS.iter().all(hidden) {
+                    continue;
+                }
                 let g = &ctx.geoms[id as usize];
                 if g.unknown {
                     out.unknown.insert(id);
@@ -469,7 +505,11 @@ fn mesh_column(ctx: &Ctx, cx: i32, cz: i32) -> Partial {
                     }
                 }
                 let biome = if ctx.opts.render_biomes {
-                    ctx.reg.biome_colors(chunk.biome(lx as usize, y, lz as usize))
+                    let id = chunk.biome(lx as usize, y, lz as usize);
+                    if id != known.0 {
+                        known = (id, ctx.reg.biome_colors(id));
+                    }
+                    known.1
                 } else {
                     plains
                 };
@@ -704,8 +744,19 @@ pub fn build_mesh(reg: &Registry, source: &Source, sel: Selection, opts: &Export
         .collect();
 
     let mut ctx = Ctx {
-        chunks: &chunks,
+        chunks: Grid::new(&chunks, cx0 - 1, cz0 - 1, cx1 + 1, cz1 + 1),
         geoms: &geoms,
+        hides: geoms
+            .iter()
+            .map(|g| {
+                let seen = g.unknown && !opts.render_unknown;
+                if seen { 0 } else { (0..6).map(|d| (g.occludes[d] as u8) << d).sum() }
+            })
+            .collect(),
+        plain: geoms
+            .iter()
+            .map(|g| !g.be && !g.unknown && fluid_kind(g) == 0 && g.parts.iter().flatten().all(|v| v.1.iter().all(|q| q.cull.is_some())))
+            .collect(),
         remap: &remap,
         sel,
         opts,

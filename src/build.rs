@@ -8,7 +8,7 @@ use crate::job::{self, CancelOnDrop, Outcome, Token};
 use crate::palette::{self, Catalog};
 /// Parallélisation des boucles indépendantes (projection, échantillonnage LiDAR).
 use crate::par;
-use crate::photo::{self, Album, Early, Stats};
+use crate::photo::{self, Album, Early, Side, Stats};
 use crate::plants::Land;
 use crate::progress::{self, PHOTOS, Report, Waiting};
 use crate::projection::{from_geo, to_geo};
@@ -274,7 +274,7 @@ pub fn build(zone: &[[f64; 2]], y_offset: i32, catalog: Option<&Catalog>, report
     const MARGIN: f64 = 3e-5;
     let bounds = Bounds { lon0: lon.0 - MARGIN, lat0: lat.0 - MARGIN, lon1: lon.1 + MARGIN, lat1: lat.1 + MARGIN };
     // Le serveur des photos est le plus lent : la recherche part dès que l'emprise est connue.
-    let early = catalog.map(|_| Early::start(bounds));
+    let early = catalog.map(|_| (Early::start(bounds), ground::Early::start(bounds)));
     // Les photos de rue se recalent sur les toits alentour : autant tout demander en une fois.
     let margin = if catalog.is_some() { photo::AROUND_ZONE + 5. } else { 0. };
     let wait = Waiting::new(report, "Téléchargement du relief LiDAR", &["sol", "toits et arbres"]);
@@ -283,27 +283,28 @@ pub fn build(zone: &[[f64; 2]], y_offset: i32, catalog: Option<&Catalog>, report
         let b = par::spawn(s, || wait.track("toits et arbres", || ign::lidar("MNS", bounds, margin)));
         (par::join(a), par::join(b))
     });
-    let (mnt, mns) = (mnt?, mns?);
+    let (mut mnt, mut mns) = (mnt?, mns?);
     let sample = |r: &ign::Raster| -> Vec<Option<f64>> { par::map(size, &|i| r.sample(geo[i][0], geo[i][1])) };
     let mut ground = sample(&mnt);
     let mut surface = sample(&mns);
     // Le LiDAR HD ne couvre pas encore toute la France : les relevés précédents bouchent ses trous.
-    let holes = ground.iter().filter(|h| h.is_none()).count();
-    let mut older = None;
+    let coarse: Vec<bool> = ground.iter().map(Option::is_none).collect();
+    let holes = coarse.iter().filter(|c| **c).count();
     if holes > 0 {
         let wait = Waiting::new(report, "Relief sans LiDAR HD", &["sol", "toits et arbres"]);
         let (soil, tops) = std::thread::scope(|s| {
-            let a = par::spawn(s, || wait.track("sol", || ign::older("MNT", bounds)));
-            let b = par::spawn(s, || wait.track("toits et arbres", || ign::older("MNS", bounds)));
+            let a = par::spawn(s, || wait.track("sol", || ign::older("MNT", bounds, margin)));
+            let b = par::spawn(s, || wait.track("toits et arbres", || ign::older("MNS", bounds, margin)));
             (par::join(a), par::join(b))
         });
-        let soil = soil?;
-        ground.iter_mut().zip(sample(&soil)).for_each(|(h, old)| *h = h.or(old));
+        // Dans les grilles mêmes : les photos de rue se calent aussi dessus.
+        mnt.fill(&soil?);
+        ground = sample(&mnt);
         // Sans ces toits-là, la BD TOPO donne encore la hauteur des bâtiments.
         if let Ok(tops) = tops {
-            surface.iter_mut().zip(sample(&tops)).for_each(|(h, old)| *h = h.or(old));
+            mns.fill(&tops);
+            surface = sample(&mns);
         }
-        older = Some(soil);
     }
     // Au large, aucun relevé : la mer, si le reste de la zone y descend.
     let known = ground::quantile(&mut ground.iter().flatten().copied().collect::<Vec<_>>(), 0.02);
@@ -313,13 +314,18 @@ pub fn build(zone: &[[f64; 2]], y_offset: i32, catalog: Option<&Catalog>, report
     }
     let ground: Vec<f64> = ground.into_iter().map(|h| h.unwrap_or(known.clamp(-4., 0.5))).collect();
     // Dénivelé d'un bord à l'autre de chaque bloc.
-    let slope: Vec<f64> = par::map(size, &|i| {
-        let p = [(i as i32 % grid.w + x0) as f64 + 0.5, (i as i32 / grid.w + z0) as f64 + 0.5];
-        let read = |g: [f64; 2]| mnt.sample(g[0], g[1]).or_else(|| older.as_ref()?.sample(g[0], g[1]));
-        let at = |dx: f64, dz: f64| to_geo(p[0] + dx, p[1] + dz).and_then(read);
+    let slope: Vec<f64> = {
+        // Milieu de chaque côté : deux blocs voisins ont le leur en commun.
+        let (w, l) = (grid.w as usize, grid.l as usize);
+        let height = |x: f64, z: f64| to_geo(x0 as f64 + x, z0 as f64 + z).and_then(|g| mnt.sample(g[0], g[1]));
+        let west = par::map((w + 1) * l, &|k| height((k % (w + 1)) as f64, (k / (w + 1)) as f64 + 0.5));
+        let north = par::map(w * (l + 1), &|k| height((k % w) as f64 + 0.5, (k / w) as f64));
         let gap = |a: Option<f64>, b: Option<f64>| a.zip(b).map_or(0., |(a, b)| a - b);
-        gap(at(0.5, 0.), at(-0.5, 0.)).hypot(gap(at(0., 0.5), at(0., -0.5)))
-    });
+        par::map(size, &|i| {
+            let k = i / w * (w + 1) + i % w;
+            gap(west[k + 1], west[k]).hypot(gap(north[i + w], north[i]))
+        })
+    };
 
     // Altitudes de gouttière de la BD TOPO, posées sur la grille.
     let mut reference = vec![f64::NAN; size];
@@ -327,13 +333,18 @@ pub fn build(zone: &[[f64; 2]], y_offset: i32, catalog: Option<&Catalog>, report
         if let (Some(alt), Some(s)) = (f.props["altitude_minimale_toit"].as_f64(), s) {
             for i in s.cells.iter().filter_map(|c| grid.index(*c)) {
                 reference[i] = alt;
+                // Les anciens toits ont des pics de plusieurs dizaines de mètres : la fiche du bâtiment les borne.
+                if let (true, Some(top), Some(h)) = (coarse[i], f.props["altitude_maximale_toit"].as_f64(), surface[i])
+                {
+                    surface[i] = Some(h.min(top.max(alt) + 0.5).max(alt - 0.5));
+                }
             }
         }
     }
 
     // Hauteurs, puis tracé du plus haut au plus bas : un mur mitoyen revient au plus haut.
     let mut ignored = 0;
-    let mut plans: Vec<(Building, Vec<[i32; 2]>, Vec<usize>, usize)> = Vec::new();
+    let mut plans: Vec<Plan> = Vec::new();
     for (k, s) in shapes.iter().enumerate() {
         job::check();
         report("Hauteur des bâtiments", &format!("{} sur {}", k + 1, shapes.len()));
@@ -426,9 +437,24 @@ pub fn build(zone: &[[f64; 2]], y_offset: i32, catalog: Option<&Catalog>, report
         let Some([x, z]) = from_geo(p[0], p[1]) else { return false };
         around([x.floor() as i32, z.floor() as i32], 22).filter_map(|c| grid.index(c)).any(|i| own[i] != NONE)
     };
+    let (sides, of) = sides_of(&plans, &shapes, &grid, &own);
+    // Même règle que la lecture des façades : un voisin bas ne cache que le pied du mur.
+    let clear = |w: usize, photo: [f64; 2]| -> bool {
+        let (p, middle) = (&plans[of[w].0].0, of[w].1);
+        let Some(from) = from_geo(photo[0], photo[1]) else { return false };
+        let cell = |v: [f64; 2]| grid.index(v.map(|v| v.floor() as i32));
+        let eye = cell(from).map_or(p.ground, |i| ground[i]) + 2.5;
+        let hides = |k: i32| {
+            let t = k as f64 / 62.;
+            let i = cell([0, 1].map(|a| middle[a] + (from[a] - middle[a]) * t)).filter(|&i| own[i] != NONE)?;
+            Some((surface[i]? + 0.5 - eye * t) / (1. - t))
+        };
+        let low = (1..60).filter_map(hides).fold(p.ground, f64::max);
+        low <= p.ground + 1.5 || p.gutter - low >= 0.3 * (p.gutter - p.ground)
+    };
     // Les photos ne dépendent pas du sol, et leur serveur est le plus lent : les deux avancent ensemble.
     let (mut paint, album) = std::thread::scope(|s| -> Result<_> {
-        let (Some(catalog), Some(early)) = (catalog, early) else {
+        let (Some(catalog), Some((early, soil))) = (catalog, early) else {
             let blocks = vec!["minecraft:grass_block[snowy=false]".to_string()];
             let colors = vec![[50., 0., 0.]];
             return Ok((ground::Paint { cells: vec![0; size], blocks, colors, ..Default::default() }, None));
@@ -438,12 +464,12 @@ pub fn build(zone: &[[f64; 2]], y_offset: i32, catalog: Option<&Catalog>, report
         let token = photos.0.clone();
         // Sans bâtiment, elles ne serviraient à rien : la recherche déjà partie s'arrête là.
         let grids = [&mns, &mnt];
-        let open = move || job::run(token, || Album::open(early, grids, &useful, &tally(report)));
+        let open = move || job::run(token, || Album::open(early, grids, &useful, &sides, &clear, &tally(report)));
         let album = built.contains(&true).then(|| s.spawn(open));
         let width = grid.w as usize;
-        let site =
-            Site { x0, z0, width, bounds, geo: &geo, ground: &ground, slope: &slope, surface: &surface, built: &built };
-        let mut paint = crate::trace::time("sol : total", || ground::paint(&site, catalog, report))?;
+        let (geo, ground, slope, surface) = (&geo, &ground, &slope, &surface);
+        let site = Site { x0, z0, width, bounds, geo, ground, slope, surface, built: &built, coarse: &coarse };
+        let mut paint = crate::trace::time("sol : total", || ground::paint(&site, catalog, soil, report))?;
         if offshore > 0 {
             let part = (100 * offshore).div_ceil(size);
             paint.warnings.push(format!("Aucun relief connu sur {part} % de la zone : prise pour la mer."));
@@ -617,6 +643,40 @@ pub fn build(zone: &[[f64; 2]], y_offset: i32, catalog: Option<&Catalog>, report
 }
 
 /// Avancement des photos : débit, pertes et temps restant au rythme constaté.
+type Plan = (Building, Vec<[i32; 2]>, Vec<usize>, usize);
+
+/// Murs qui donnent sur le vide, avec le rang de leur bâtiment et le point, en blocs, devant leur milieu.
+fn sides_of(plans: &[Plan], shapes: &[&Shape], grid: &Grid, own: &[u32]) -> (Vec<Side>, Vec<(usize, [f64; 2])>) {
+    let (mut sides, mut of) = (Vec::new(), Vec::new());
+    for (id, plan) in plans.iter().enumerate() {
+        for ring in &shapes[plan.3].rings {
+            let corners = house::simplify(ring, 1.);
+            for k in 0..corners.len() {
+                let (a, b) = (corners[k], corners[(k + 1) % corners.len()]);
+                let (dx, dz) = (b[0] - a[0], b[1] - a[1]);
+                let length = dx.hypot(dz);
+                if length < 3. {
+                    continue;
+                }
+                for way in [2., -2.] {
+                    let front = [(a[0] + b[0]) / 2. - way * dz / length, (a[1] + b[1]) / 2. + way * dx / length];
+                    // Libre, ou au-dessus d'un voisin nettement plus bas.
+                    let free = grid.index(front.map(|v| v.floor() as i32)).is_some_and(|i| match own[i] {
+                        NONE => true,
+                        n => n as usize != id && plans[n as usize].0.gutter + 4. <= plan.0.gutter,
+                    });
+                    let geo = |p: [f64; 2]| to_geo(p[0], p[1]);
+                    if let (true, Some(a), Some(b), Some(at)) = (free, geo(a), geo(b), geo(front)) {
+                        sides.push(Side { ends: [a, b], front: at });
+                        of.push((id, front));
+                    }
+                }
+            }
+        }
+    }
+    (sides, of)
+}
+
 fn tally(report: Report) -> impl Fn(usize, usize, usize, usize) + Sync {
     let start = std::time::Instant::now();
     // Le serveur principal accepte une rafale puis ralentit : seul le rythme récent annonce la suite.

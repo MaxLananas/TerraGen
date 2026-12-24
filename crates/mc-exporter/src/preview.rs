@@ -54,12 +54,17 @@ pub struct Batch {
     translucent: bool,
 }
 
+/// 96 bytes of vertices per quad
+const BATCH_QUADS: usize = 1 << 20;
+
 impl PreviewMesh {
     pub fn build(reg: &Registry, mesh: &Mesh) -> PreviewMesh {
         let sel = mesh.sel;
         let c = [(sel.x1 - sel.x0 + 1) as f32 / 2.0, (sel.y0 + sel.y1 + 1) as f32 / 2.0, (sel.z1 - sel.z0 + 1) as f32 / 2.0];
         let radius = (c[0] * c[0] + ((sel.y1 - sel.y0 + 1) as f32 / 2.0).powi(2) + c[2] * c[2]).sqrt().max(4.0);
-        let mut by_mat: HashMap<MatKey, (Vec<f32>, Vec<u32>)> = HashMap::new();
+        let mut by_mat: HashMap<(MatKey, usize), (Vec<f32>, Vec<u32>)> = HashMap::new();
+        // a GPU buffer holds at most 256 MB: common materials are split over several batches
+        let mut count: HashMap<MatKey, usize> = HashMap::new();
         for q in &mesh.quads {
             let p = q.pos;
             let e1 = [p[1][0] - p[0][0], p[1][1] - p[0][1], p[1][2] - p[0][2]];
@@ -72,7 +77,9 @@ impl PreviewMesh {
             let n = n.map(|v| v / l);
             // Minecraft-like directional shading
             let shade = n[1] * n[1] * if n[1] > 0.0 { 1.0 } else { 0.5 } + n[2] * n[2] * 0.8 + n[0] * n[0] * 0.6;
-            let (v, idx) = by_mat.entry(q.mat).or_default();
+            let seen = count.entry(q.mat).or_default();
+            let (v, idx) = by_mat.entry((q.mat, *seen / BATCH_QUADS)).or_default();
+            *seen += 1;
             let base = (v.len() / 6) as u32;
             for k in 0..4 {
                 let s = shade * q.light[k] as f32 / 255.0;
@@ -82,7 +89,7 @@ impl PreviewMesh {
         }
         let mut batches: Vec<Batch> = by_mat
             .into_iter()
-            .map(|(m, (verts, idx))| {
+            .map(|((m, _), (verts, idx))| {
                 let img = material_image(reg, &m);
                 Batch { verts, idx, tex_w: img.w, tex_h: img.h, rgba: img.rgba, translucent: img.translucent }
             })

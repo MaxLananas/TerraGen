@@ -75,15 +75,16 @@ fn straighten(site: &Site, field: &Field, height: &mut [f64], mapped: &[Vec<[f64
         }
         // Tracé du mur : une colonne isolée du mauvais côté rejoint ses voisines.
         for _ in 0..2 {
-            let before = height.to_vec();
+            let mut moved: Vec<(usize, f64)> = Vec::new();
             for (&i, side) in cells.iter().zip(&sides) {
                 let Some((low, high)) = side.filter(|_| wall[i]) else { continue };
                 let middle = (low + high) / 2.;
-                let near: Vec<usize> =
-                    build::around(site.place(field, i), 1).filter_map(|p| site.cell(field, p)).collect();
-                let up = near.iter().filter(|&&j| before[j] > middle).count();
-                height[i] = if 2 * up > near.len() { high } else { low };
+                let near = || build::around(site.place(field, i), 1).filter_map(|p| site.cell(field, p));
+                let up = near().filter(|&j| height[j] > middle).count();
+                moved.push((i, if 2 * up > near().count() { high } else { low }));
             }
+            // Toutes ensemble, une fois décidées ; ne recopier que ce mur, pas la zone, pour chacun d'eux.
+            moved.into_iter().for_each(|(i, h)| height[i] = h);
         }
     }
     wall

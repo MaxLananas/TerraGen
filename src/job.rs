@@ -8,6 +8,7 @@ use std::cell::RefCell;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::JoinHandle;
 
 #[derive(Clone, Default)]
 pub struct Token(Arc<Flag>);
@@ -89,6 +90,24 @@ pub fn run<T>(token: Token, work: impl FnOnce() -> Result<T>) -> Outcome<T> {
         Err(cause) => {
             let text = cause.downcast_ref::<String>().map(String::as_str).or(cause.downcast_ref::<&str>().copied());
             Outcome::Failed(format!("erreur interne : {}", text.unwrap_or("cause inconnue")))
+        }
+    }
+}
+
+/// Tâche menée à part, à recueillir plus tard.
+pub type Task<T> = JoinHandle<Outcome<T>>;
+
+pub fn apart<T: Send + 'static>(token: Token, work: impl FnOnce() -> Result<T> + Send + 'static) -> Task<T> {
+    std::thread::spawn(move || run(token, work))
+}
+
+pub fn collect<T>(task: Task<T>) -> Result<T> {
+    match task.join() {
+        Ok(Outcome::Completed(value)) => Ok(value),
+        Ok(Outcome::Failed(e)) => Err(e.into()),
+        _ => {
+            check();
+            Err("interrompu".into())
         }
     }
 }

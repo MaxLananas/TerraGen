@@ -3353,7 +3353,7 @@ dependencies = [
 
 [[package]]
 name = "terragen"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "eframe",
  "flate2",
@@ -3365,7 +3365,6 @@ dependencies = [
  "sha1",
  "ureq 3.6.0",
  "zip",
- "zopfli",
 ]
 
 [[package]]
