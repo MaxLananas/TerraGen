@@ -57,6 +57,7 @@ You need an internet connection, and the block textures of Minecraft Java. Terra
 | **Streets** | kerbs and crossings drawn with stairs sunk into the ground; lane lines recognised on the aerial photo, then redrawn straight, solid or dashed |
 | **Shops** | shopfronts where OpenStreetMap or the street photos show one |
 | **Water** | real depth, banks and level |
+| **Bridges** | deck, piers, arches, lattice, towers, cables and parapets measured in the LiDAR HD point cloud |
 | **Trees** | found one by one in the LiDAR, then replaced by a model of the same type and size |
 | **Wild plants** | grass, ferns and bushes laid out in patches, denser under forests and in scrub |
 | **Fields** | crop type and row direction from the farm parcel registry (RPG): cereals, maize, vines, lavender, sunflowers… |
@@ -80,7 +81,8 @@ This is version 0.2, meant as a **solid base to build on**, not a finished map.
 - Some windows are missing or misplaced; balconies are placed by rule, not read.
 - Churches and monuments get the right volume, but no doors or windows.
 - Walls at an angle are jagged, and interiors are empty.
-- Bridges, real staircases, railways and street furniture are not built.
+- Bridge piers are only built where the LiDAR sees them. Those hidden under a low, wide deck are reported, not invented.
+- Real staircases, railway tracks and street furniture are not built.
 
 ## Command line
 

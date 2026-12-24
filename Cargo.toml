@@ -1,6 +1,6 @@
 [package]
 name = "terragen"
-version = "0.3.1"
+version = "0.4.0"
 edition = "2024"
 license = "MIT"
 description = "Turns an area of France selected on a map into a Minecraft schematic at 1:1 scale"
@@ -14,6 +14,7 @@ members = ["crates/mc-exporter"]
 eframe = "0.35.0"
 flate2 = "1.1"
 image = { version = "0.25.10", default-features = false, features = ["jpeg", "png"] }
+laz = { version = "0.14.0", default-features = false }
 mc-exporter = { path = "crates/mc-exporter" }
 rfd = "0.18.0"
 serde = { version = "1", features = ["derive"] }

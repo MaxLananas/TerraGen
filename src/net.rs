@@ -222,8 +222,14 @@ fn exchange(
     let _active = Active::new();
     let source = trace::source(url);
     let start = Instant::now();
+    // Morceau de fichier : voir `part`.
+    let (url, range) = url.split_once('#').map_or((url, None), |(url, range)| (url, Some(range)));
     let sent = match form {
-        None => AGENT.get(url).config().timeout_recv_response(Some(wait)).build().call(),
+        None => {
+            let ask = AGENT.get(url);
+            let ask = if let Some(range) = range { ask.header("Range", range) } else { ask };
+            ask.config().timeout_recv_response(Some(wait)).build().call()
+        }
         Some(data) => {
             AGENT.post(url).config().timeout_recv_response(Some(wait)).build().send_form([("data", data)])
         }
@@ -236,7 +242,12 @@ fn exchange(
             return Err(e.to_string());
         }
     };
-    let status = response.status().as_u16();
+    let status = match response.status().as_u16() {
+        206 if range.is_some() => 200,
+        // Le fichier entier, parfois des centaines de mégaoctets, au lieu du morceau.
+        200 if range.is_some() => return Err("ce serveur ne sait pas envoyer un morceau de fichier".into()),
+        status => status,
+    };
     let good = status == 200;
     // Une date est aussi permise, mais aucun de ces serveurs n'en envoie : le recul habituel suffit alors.
     let header = |k: &str| response.headers().get(k).and_then(|v| v.to_str().ok()).and_then(|v| v.trim().parse().ok());
@@ -511,6 +522,14 @@ pub fn cached(key: &str, valid: &dyn Fn(&[u8]) -> bool, load: impl FnOnce() -> R
 /// Télécharge une ressource, avec cache disque.
 pub fn fetch(url: &str, kind: Kind) -> Result<Vec<u8>> {
     cached(url, &|d| kind.check(d).is_ok(), || download(url, kind))
+}
+
+/// Morceau d'un gros fichier, avec cache disque. Le morceau demandé voyage après un `#` : chacun a sa place au cache.
+pub fn part(url: &str, from: u64, size: usize) -> Result<Vec<u8>> {
+    if size == 0 {
+        return Ok(Vec::new());
+    }
+    fetch(&format!("{url}#bytes={from}-{}", from + size as u64 - 1), Kind::Raw(size))
 }
 
 /// Écrit un texte libre dans une adresse.

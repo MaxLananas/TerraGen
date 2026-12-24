@@ -1,6 +1,7 @@
 //! Construction de la zone : terrain LiDAR et murs en laine, un bâtiment par couleur.
 
 use crate::Result;
+use crate::bridge;
 use crate::ground::{self, Site};
 use crate::house::{self, Plot, Town};
 use crate::ign::{self, Bounds, Footprint};
@@ -77,6 +78,7 @@ pub struct Scene {
     pub masonry: Vec<u16>,
     pub houses: Decor,
     pub trees: Decor,
+    pub bridges: Decor,
     /// Herbes, buissons et cultures.
     pub plants: Decor,
     pub warnings: Vec<String>,
@@ -274,7 +276,7 @@ pub fn build(zone: &[[f64; 2]], y_offset: i32, catalog: Option<&Catalog>, report
     const MARGIN: f64 = 3e-5;
     let bounds = Bounds { lon0: lon.0 - MARGIN, lat0: lat.0 - MARGIN, lon1: lon.1 + MARGIN, lat1: lat.1 + MARGIN };
     // Le serveur des photos est le plus lent : la recherche part dès que l'emprise est connue.
-    let early = catalog.map(|_| (Early::start(bounds), ground::Early::start(bounds)));
+    let early = catalog.map(|_| (Early::start(bounds), ground::Early::start(bounds), bridge::Early::start(bounds)));
     // Les photos de rue se recalent sur les toits alentour : autant tout demander en une fois.
     let margin = if catalog.is_some() { photo::AROUND_ZONE + 5. } else { 0. };
     let wait = Waiting::new(report, "Téléchargement du relief LiDAR", &["sol", "toits et arbres"]);
@@ -453,11 +455,11 @@ pub fn build(zone: &[[f64; 2]], y_offset: i32, catalog: Option<&Catalog>, report
         low <= p.ground + 1.5 || p.gutter - low >= 0.3 * (p.gutter - p.ground)
     };
     // Les photos ne dépendent pas du sol, et leur serveur est le plus lent : les deux avancent ensemble.
-    let (mut paint, album) = std::thread::scope(|s| -> Result<_> {
-        let (Some(catalog), Some((early, soil))) = (catalog, early) else {
+    let (mut paint, album, spans) = std::thread::scope(|s| -> Result<_> {
+        let (Some(catalog), Some((early, soil, spans))) = (catalog, early) else {
             let blocks = vec!["minecraft:grass_block[snowy=false]".to_string()];
             let colors = vec![[50., 0., 0.]];
-            return Ok((ground::Paint { cells: vec![0; size], blocks, colors, ..Default::default() }, None));
+            return Ok((ground::Paint { cells: vec![0; size], blocks, colors, ..Default::default() }, None, None));
         };
         // Si le sol échoue, les photos s'arrêtent aussi.
         let photos = CancelOnDrop(Token::child());
@@ -467,9 +469,21 @@ pub fn build(zone: &[[f64; 2]], y_offset: i32, catalog: Option<&Catalog>, report
         let open = move || job::run(token, || Album::open(early, grids, &useful, &sides, &clear, &tally(report)));
         let album = built.contains(&true).then(|| s.spawn(open));
         let width = grid.w as usize;
+        report("Ponts", "relevé LiDAR en trois dimensions");
+        let spans = crate::trace::time("ponts : relevé", || bridge::decks(spans, x0, z0, width, &ground));
+        // Un tablier n'est ni un arbre ni un talus : le sol se lit dessous.
+        let mut surface = surface.clone();
+        if let Ok(d) = &spans {
+            (0..size).filter(|&i| !d.level[i].is_nan()).for_each(|i| surface[i] = Some(ground[i]));
+        }
         let (geo, ground, slope, surface) = (&geo, &ground, &slope, &surface);
         let site = Site { x0, z0, width, bounds, geo, ground, slope, surface, built: &built, coarse: &coarse };
         let mut paint = crate::trace::time("sol : total", || ground::paint(&site, catalog, soil, report))?;
+        let spans = spans
+            .map_err(|e| {
+                paint.warnings.push(format!("Relevé des ponts indisponible ({e}) : ils ne sont pas construits."))
+            })
+            .ok();
         if offshore > 0 {
             let part = (100 * offshore).div_ceil(size);
             paint.warnings.push(format!("Aucun relief connu sur {part} % de la zone : prise pour la mer."));
@@ -496,7 +510,7 @@ pub fn build(zone: &[[f64; 2]], y_offset: i32, catalog: Option<&Catalog>, report
         };
         job::check();
         report(PHOTOS, "");
-        Ok((paint, album))
+        Ok((paint, album, spans))
     })?;
 
     let kept: Vec<usize> = plans.iter().flat_map(|p| p.2.iter().copied()).collect();
@@ -524,6 +538,45 @@ pub fn build(zone: &[[f64; 2]], y_offset: i32, catalog: Option<&Catalog>, report
             })
         })
         .collect();
+
+    let bridges = match (catalog, &spans, &paint.photo) {
+        (Some(catalog), Some(spans), Some(photo)) => {
+            report("Ponts", "");
+            let photo = |i: usize| photo.sample(geo[i][0], geo[i][1]).map(palette::from_srgb);
+            let mut used: Vec<usize> = vec![0; paint.blocks.len()];
+            (0..size).filter(|&i| paint.street[i]).for_each(|i| used[paint.cells[i] as usize] += 1);
+            let common = used.iter().sum::<usize>() / 50 + 20;
+            let common: Vec<&String> = paint.blocks.iter().zip(&used).filter(|u| *u.1 > common).map(|u| u.0).collect();
+            let paving: Vec<&palette::Block> =
+                catalog.blocks.iter().filter(|b| common.contains(&&b.state) && b.motif < 6.).collect();
+            let width = grid.w as usize;
+            let water = &paint.water.cells;
+            let wet = |i: usize| water.get(i).is_some_and(Option::is_some);
+            let (ground, active, built) = (&ground, &active, &built);
+            let photo = &photo;
+            let land = bridge::Land {
+                x0,
+                z0,
+                width,
+                ground,
+                built,
+                active,
+                wet: &wet,
+                photo,
+                paving: &paving,
+                catalog,
+                y_offset,
+            };
+            let (decor, unseen) = crate::trace::time("ponts : construction", || bridge::raise(spans, &land));
+            if unseen > 0 {
+                paint.warnings.push(format!(
+                    "{unseen} pont(s) dont le LiDAR ne voit pas les piles, cachées sous le tablier : à poser à la main."
+                ));
+            }
+            decor
+        }
+        _ => Decor::default(),
+    };
 
     let mut photos = None;
     // Fiche BD TOPO de chaque bâtiment : celle qui recouvre le plus de ses blocs.
@@ -634,6 +687,7 @@ pub fn build(zone: &[[f64; 2]], y_offset: i32, catalog: Option<&Catalog>, report
         ignored,
         houses,
         trees,
+        bridges,
         plants,
         masonry: paint.masonry,
         surfaces: paint.blocks.into_iter().zip(paint.colors).collect(),
@@ -711,7 +765,7 @@ impl Scene {
         // Marge d'air au-dessus du sol, pour effacer un ancien terrain plus haut.
         let high = cols().map(|c| c.wall.map_or(c.ground, |w| w.top).max(c.water.unwrap_or(c.ground) + 12)).max();
         let last = |d: &Decor| d.blocks.last().map_or(i32::MIN, |b| b.0);
-        let top = last(&self.trees).max(last(&self.houses)).max(last(&self.plants));
+        let top = last(&self.trees).max(last(&self.houses)).max(last(&self.plants)).max(last(&self.bridges));
         (low, high.unwrap_or(low).max(top))
     }
 }

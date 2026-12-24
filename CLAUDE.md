@@ -25,6 +25,8 @@ VUE_HAUT=9 ./target/release/examples/vue <in.schem> <out.png> 200 30 6
 ./target/release/examples/flore
 # Garde chaque façade redressée avec ce qui y a été lu
 TERRAGEN_FACADES=<dossier existant> ./target/release/terragen gen ...
+# Élévation de chaque pont : les deux faces relevées, puis ce qui est construit
+TERRAGEN_PONTS=<dossier existant> ./target/release/terragen gen ...
 # Où passe le temps, étape par étape et serveur par serveur
 TERRAGEN_TEMPS=1 ./target/release/terragen gen ...
 ```
@@ -39,6 +41,8 @@ Zones de référence :
 |---|---|
 | `src/build.rs` | assemble tout : relief, emprises, sol, bâtiments, arbres → `Scene` |
 | `src/ground.rs`, `relief.rs`, `water.rs`, `street.rs` | sol, terrasses et murs, eau, rues et bordures |
+| `src/bridge.rs` | ponts : tablier, piles, arches, treillis, câbles, garde-corps, d’après le nuage de points |
+| `src/cloud.rs` | nuage de points LiDAR HD, lu par morceaux (COPC), le long des ponts seulement |
 | `src/house.rs` | murs, fenêtres, toits ; `copy` (façade photographiée), `imitate` (voisin) |
 | `src/roof.rs` | toits : points du LiDAR → pans plans, redressés sur les façades |
 | `src/bays.rs` | fenêtres lues → grille d’étages et de travées |
@@ -66,6 +70,7 @@ Zones de référence :
 - Buisson : un bloc de feuilles posé au sol, entouré de plantes de sa teinte.
 - Chemins : une seule ligne de dalles à chaque marche. Bordures et passages piétons : escaliers enfoncés dans le sol.
 - Terrasses : vrai mur et garde-corps. Eau : vraie profondeur.
+- Ponts : une pile n'existe que si ses faces sont dans le relevé, jamais à intervalle régulier. Sinon, l'app le signale.
 - Bâtiments : pas d'intérieur, blocs sombres derrière les fenêtres.
 - Fenêtres : trappes de fer et barres de l'End, ou murets `tall` d'un seul côté dans la teinte du mur.
 - Mur sans photo lisible : imite le voisin photographié côté rue, reste nu côté cour.
@@ -80,6 +85,8 @@ Zones de référence :
 - L'IGN renvoie parfois ses erreurs en XML avec un code 200, et laisse parfois une image deux minutes sans réponse.
 - `panoramax.openstreetmap.fr` admet une soixantaine de photos d'affilée, puis une par seconde : c'est ce qui dure le plus à froid.
 - D'où `photo::choose` : les photos se choisissent mur par mur avant le téléchargement. Ne pas tout redemander.
+- Sous un pont, le LiDAR voit aussi les camions (jusqu'à 4,5 m), les bateaux et les arbres : voir `TRUCK` et le test `piles_relevees_seulement`.
+- Le modèle de terrain de l'IGN prend parfois un arc métallique pour du sol (Garabit).
 - Un fil se lance avec `par::spawn`, sinon l'annulation ne l'atteint pas ; pas de `job::check` sous verrou.
 - Pas de LiDAR HD partout (Belle-Île par exemple) : l'ancien relief est fusionné dans les mêmes grilles, mais il est faux de plusieurs mètres sur l'eau. Là (`Site::coarse`), c'est CoSIA qui situe la mer.
 - `Scene::y_range` doit couvrir tout nouveau bloc ajouté.
@@ -90,7 +97,7 @@ Zones de référence :
 - Commentaires, interface et messages en français ; README en anglais.
 - Commentaires courts, qui disent pourquoi.
 - Ne pas versionner `out/`, `cache/`, `arbres/`, ni aucune texture de Minecraft.
-- Commits sans ligne de co-auteur ni mention d'outil. Et toujours ajouter MaxLananas a chaque commit parce que dans le fond il est là.
+- Commits sans ligne de co-auteur ni mention d'outil.
 
 ## Publier une version
 

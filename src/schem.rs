@@ -204,8 +204,8 @@ struct World<'a> {
     rails: u16,
     /// Côtés raccordés de chaque rambarde.
     joints: Vec<u8>,
-    /// États des plantes, des bâtiments, puis des arbres.
-    decors: [Vec<u16>; 3],
+    /// États des plantes, des bâtiments, des arbres, puis des ponts.
+    decors: [Vec<u16>; 4],
 }
 
 impl World<'_> {
@@ -224,7 +224,8 @@ impl World<'_> {
             })
         };
         let surfaces = scene.surfaces.iter().map(|s| add(&s.0)).collect();
-        let decors = [&scene.plants, &scene.houses, &scene.trees].map(|d| d.states.iter().map(&mut add).collect());
+        let decors = [&scene.plants, &scene.houses, &scene.trees, &scene.bridges]
+            .map(|d| d.states.iter().map(&mut add).collect());
 
         // Une rambarde se raccorde à celles d'à côté, et à un sol plus haut d'un bloc.
         let joints = (0..scene.columns.len())
@@ -268,8 +269,10 @@ impl World<'_> {
             },
         };
         let mut layer: Vec<u16> = scene.columns.iter().enumerate().map(block).collect();
-        // Plantes, bâtiments, puis arbres par-dessus.
-        for (decor, states) in [&scene.plants, &scene.houses, &scene.trees].into_iter().zip(&self.decors) {
+        // Plantes, bâtiments, arbres, puis ponts par-dessus.
+        for (decor, states) in
+            [&scene.plants, &scene.houses, &scene.trees, &scene.bridges].into_iter().zip(&self.decors)
+        {
             // Rien ne se perd sous la première couche.
             let from = if y == self.y0 { 0 } else { decor.blocks.partition_point(|b| b.0 < y) };
             let to = decor.blocks.partition_point(|b| b.0 <= y);
@@ -384,6 +387,7 @@ mod tests {
             houses: Decor::default(),
             trees,
             plants: Decor::default(),
+            bridges: Decor::default(),
             warnings: vec![],
             photos: None,
         };
