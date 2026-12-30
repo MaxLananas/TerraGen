@@ -1,5 +1,5 @@
 # Exécutables Windows et Linux, entièrement optimisés.
-
+#
 # Attachés à la release quand on en publie une ; lançable à la main, et refaits quand le code change
 # sur une branche de travail, pour les télécharger et les essayer (artefacts de l'exécution).
 name: release
@@ -37,11 +37,28 @@ jobs:
           sudo apt-get install -y pkg-config libx11-dev libxcursor-dev libxrandr-dev libxi-dev \
             libxkbcommon-dev libwayland-dev libgl1-mesa-dev libudev-dev
 
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo test --release --workspace
-      # Les exemples servent au contrôle visuel : vérifiés ici pour alléger la CI de chaque envoi.
-      - run: cargo check --release --examples
+      - name: Linker rapide (mold, Linux)
+        # L'édition de liens du binaire final domine le temps à cache chaud ; mold la divise
+        # par plusieurs. Binaire épinglé depuis GitHub (ubuntu-22.04 n'a pas mold en dépôts).
+        # Avant le cache Rust : Swatinem inclut RUSTFLAGS dans sa clé, les artefacts liés
+        # avec mold ne doivent pas être mélangés avec ceux liés autrement. Si le
+        # téléchargement échoue, on continue sans : le lien prendra plus de temps.
+        if: matrix.name == 'linux'
+        continue-on-error: true
+        run: |
+          curl -fsSL -o /tmp/mold.tar.gz "https://github.com/rui314/mold/releases/download/v2.34.0/mold-2.34.0-x86_64-linux.tar.gz"
+          tar -xzf /tmp/mold.tar.gz -C /tmp
+          if [ -x /tmp/mold-2.34.0-x86_64-linux/bin/mold ]; then
+            echo "/tmp/mold-2.34.0-x86_64-linux/bin" >> "$GITHUB_PATH"
+            echo "RUSTFLAGS=-C link-arg=-fuse-ld=mold" >> "$GITHUB_ENV"
+          fi
 
+      - uses: Swatinem/rust-cache@v2
+      # Tests en release, ciblés (lib + projection) : build.yml couvre déjà tout le reste en dev.
+      # Avant, `--workspace` compilait en opt-3/LTO les tests ignorés (vagues, minecraft),
+      # les exemples et le harnais de mc-exporter — qui n'a aucun test. La lib compilée ici
+      # est réutilisée telle quelle par le build juste après.
+      - run: cargo test --release -p terragen --lib --test projection
       - name: Build and package
         shell: bash
         run: |
@@ -53,6 +70,10 @@ jobs:
             tar -czf dist/TerraGen-linux-x86_64.tar.gz -C target/release terragen -C ../.. LICENSE THIRD_PARTY.md
             ./target/release/terragen --version
           fi
+
+      # Les exemples servent au contrôle visuel : vérifiés ici pour alléger la CI de chaque envoi.
+      # Après le build : toutes les dépendances release sont déjà chaudes, ce contrôle est presque gratuit.
+      - run: cargo check --release --examples
 
       - uses: actions/upload-artifact@v4
         with:

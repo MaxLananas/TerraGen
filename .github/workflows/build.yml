@@ -37,7 +37,9 @@ jobs:
         run: echo "version=$(head -c 12 ~/.rustup/update-hashes/stable-* || echo stable)" >> "$GITHUB_OUTPUT"
 
       # La clé suit aussi ce fichier : changer les options de compilation doit refaire le cache.
-      # Pas de repli sur un ancien cache : ses artefacts s'empileraient et ralentiraient chaque restauration.
+      # Repli sur la même version de Rust (autre lockfile) : cargo ne recompile alors que ce qui a
+      # réellement changé, au lieu de tout refaire quand le lockfile bouge. Pas de repli au-delà :
+      # les artefacts d'une autre version de rustc sont incompatibles et ralentiraient tout.
       - uses: actions/cache@v5
         with:
           path: |
@@ -45,13 +47,31 @@ jobs:
             ~/.cargo/registry/cache
             target
           key: test-${{ steps.rust.outputs.version }}-${{ hashFiles('Cargo.lock', '**/Cargo.toml', '.github/workflows/build.yml') }}
+          restore-keys: |
+            test-${{ steps.rust.outputs.version }}-
+
+      - name: Linker rapide (mold)
+        # À cache chaud, l'édition de liens du binaire de test (eframe/wgpu) domine le temps ;
+        # mold la divise par plusieurs. Binaire épinglé depuis GitHub : quelques secondes,
+        # contre une mise à jour apt complète. Si le téléchargement échoue, on continue sans :
+        # le lien prendra plus de temps, mais le job ne doit pas échouer pour ça.
+        continue-on-error: true
+        run: |
+          curl -fsSL -o /tmp/mold.tar.gz "https://github.com/rui314/mold/releases/download/v2.34.0/mold-2.34.0-x86_64-linux.tar.gz"
+          tar -xzf /tmp/mold.tar.gz -C /tmp
+          if [ -x /tmp/mold-2.34.0-x86_64-linux/bin/mold ]; then
+            echo "/tmp/mold-2.34.0-x86_64-linux/bin" >> "$GITHUB_PATH"
+            echo "RUSTFLAGS=-C link-arg=-fuse-ld=mold" >> "$GITHUB_ENV"
+          fi
 
       - name: Tests
         # `bash` explicite : active pipefail, sinon `tee` masque l'échec de cargo.
+        # `-p terragen` : mc-exporter (code mort vendorisé) n'a aucun test ; le compiler
+        # ici ne ferait que perdre du temps. Il reste compilé comme dépendance en release.
         shell: bash
         run: |
           status=0
-          cargo test --workspace --lib --test projection --message-format=short 2>&1 | tee test.log || status=$?
+          cargo test -p terragen --lib --test projection --message-format=short 2>&1 | tee test.log || status=$?
           # Les erreurs remontent en annotations, lisibles même sans les journaux complets.
           if [ "$status" -ne 0 ]; then
             grep -E "^(error|warning: unused)|: error|panicked|FAILED|^ +left|^ +right|^test .*FAILED" -A2 test.log \
