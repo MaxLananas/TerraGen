@@ -39,15 +39,21 @@ import urllib.request
 import zlib
 from pathlib import Path
 
+try:  # présent en CI (pip install pillow dans le workflow) ; absent en local
+    from PIL import Image
+except ImportError:
+    Image = None
+
 BASE = "https://map.btefrance.fr/maps/btefrance"
 OUT = Path(__file__).resolve().parent.parent / "docs" / "bluemap-refs"
 UA = {"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36"}
 
 # Lieux de référence : nom de fichier -> (x, z) blocs BTE.
 SITES = {
-    "serpent": (2454074, -4996597),        # ancre du lien de l'utilisateur
-    "pont-du-gard": (2835378, -4450810),   # monument (l'ancre du lien est la caméra)
+    "serpent": (2454074, -4996597),          # ancre du lien de l'utilisateur
+    "pont-du-gard": (2835378, -4450810),     # monument (l'ancre du lien est la caméra)
     "phare-de-goury": (2573687, -5259407),
+    "montmartre-temoin": (2852010, -5052977),  # startPos du serveur : témoin hires
 }
 
 
@@ -62,19 +68,25 @@ def hires_url(x, z):
     return f"{BASE}/tiles/0/{split_path(tx, tz)}.prbm", tx, tz
 
 
-def lowres_url(x, z):
-    tx, tz = math.floor(x / 500), math.floor(z / 500)
-    return f"{BASE}/tiles/1/{split_path(tx, tz)}.png", tx, tz
+def lowres_url(tx, tz):
+    return f"{BASE}/tiles/1/{split_path(tx, tz)}.png"
 
 
 def download(url):
-    """(octets ou None, description du résultat). Ne lève jamais."""
+    """(octets ou None, description du résultat). Ne lève jamais.
+
+    Un 204 ou un corps vide signifient « tuile absente » côté BlueMap :
+    on les rend comme None pour que les replis (.gz) puissent jouer.
+    """
     last = "?"
     for attempt in range(3):
         try:
             req = urllib.request.Request(url, headers=UA)
             with urllib.request.urlopen(req, timeout=90) as r:
-                return r.read(), f"HTTP {r.status}"
+                data = r.read()
+                if r.status == 204 or not data:
+                    return None, f"HTTP {r.status} (vide)"
+                return data, f"HTTP {r.status}"
         except urllib.error.HTTPError as e:
             last = f"HTTP {e.code}"
             if e.code in (404, 204, 403, 401):
@@ -216,9 +228,9 @@ def main():
             if raw2 is not None:
                 raw, info, url = raw2, info2, url + ".gz"
             else:
-                info = f"{info} ; .gz : {info2}"
+                info = f"{info} ; {url}.gz : {info2}"
         if raw is None:
-            manifest.append(f"{name} hires tuile ({tx},{tz}) : ÉCHEC ({info}) {url}")
+            manifest.append(f"{name} hires tuile ({tx},{tz}) : ABSENTE ({info})")
         else:
             try:
                 attrs, _idx, _grp = parse_prwm(maybe_gunzip(raw))
@@ -235,22 +247,42 @@ def main():
                                 + traceback.format_exc(limit=3))
         time.sleep(0.3)
 
-        # Lowres lod1 (.png tel quel)
-        url, tx, tz = lowres_url(x, z)
-        raw, info = download(url)
-        if raw is None:
-            manifest.append(f"{name} lowres tuile ({tx},{tz}) : ÉCHEC ({info}) {url}")
-        elif not raw.startswith(b"\x89PNG"):
-            manifest.append(f"{name} lowres tuile ({tx},{tz}) : réponse non-PNG ({info}, {len(raw)} o) {url}")
-        else:
-            dest = OUT / f"{name}-lowres.png"
-            dest.write_bytes(raw)
-            manifest.append(f"{name} lowres tuile ({tx},{tz}) : {info} ({len(raw)} o) {url} -> {dest.name}")
-            ok += 1
-        time.sleep(0.3)
+        # Lowres lod1 : grille 3x3 autour du point, assemblée en une image.
+        ctx, ctz = math.floor(x / 500), math.floor(z / 500)
+        tiles = {}
+        for dz in (-1, 0, 1):
+            for dx in (-1, 0, 1):
+                txx, tzz = ctx + dx, ctz + dz
+                url = lowres_url(txx, tzz)
+                raw, info = download(url)
+                if raw is None:
+                    manifest.append(f"{name} lowres ({txx},{tzz}) : ABSENTE ({info})")
+                elif not raw.startswith(b"\x89PNG"):
+                    manifest.append(f"{name} lowres ({txx},{tzz}) : non-PNG ({info}, {len(raw)} o)")
+                else:
+                    tiles[(dx, dz)] = raw
+                    if dx == 0 and dz == 0:
+                        (OUT / f"{name}-lowres.png").write_bytes(raw)
+                        manifest.append(f"{name} lowres centre ({txx},{tzz}) : {info} ({len(raw)} o)")
+                        ok += 1
+                time.sleep(0.3)
+        if Image is not None and len(tiles) >= 1:
+            size = 500
+            canvas = Image.new("RGB", (3 * size, 3 * size), (0, 0, 0))
+            import io
+            for (dx, dz), raw in tiles.items():
+                canvas.paste(Image.open(io.BytesIO(raw)), ((dx + 1) * size, (dz + 1) * size))
+            dest = OUT / f"{name}-lowres3x3.png"
+            canvas.save(dest)
+            manifest.append(f"{name} lowres 3x3 assemblée -> {dest.name} ({dest.stat().st_size} o, {len(tiles)}/9 tuiles)")
+        elif tiles:
+            for (dx, dz), raw in tiles.items():
+                if dx or dz:
+                    (OUT / f"{name}-lowres-{dx:+d}_{dz:+d}.png").write_bytes(raw)
+            manifest.append(f"{name} lowres : tuiles individuelles sauvées (PIL absent, pas d'assemblage)")
 
     manifest.append("")
-    manifest.append(f"{ok} tuile(s) récupérée(s) et rendue(s).")
+    manifest.append(f"{ok} tuile(s) centrale(s)/hires récupérée(s).")
     (OUT / "MANIFEST.txt").write_text("\n".join(manifest) + "\n", encoding="utf-8")
     print("\n".join(manifest))
     return 0 if ok else 3
