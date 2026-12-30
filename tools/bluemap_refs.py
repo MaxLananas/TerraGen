@@ -152,7 +152,7 @@ def parse_prwm(data):
         pos += 4
         if nxt == -1:
             break
-        material, start, count = struct.unpack_from(f"{e}ii", data, pos)
+        material, start, count = struct.unpack_from(f"{e}iii", data, pos)
         groups.append((nxt, start, count))
         pos += 8
     return attributes, indices, groups
