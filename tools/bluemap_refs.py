@@ -1,9 +1,15 @@
 #!/usr/bin/env python3
 """Télécharge les tuiles BlueMap des lieux de référence (BTE France) et les rend.
 
-Lancé par le workflow `bluemap-refs` (les runners GitHub Actions ont un accès
-Internet complet ; l'environnement de développement, lui, ne joint pas le
-serveur). Les PNG rendus sont commités dans docs/bluemap-refs/ pour analyse.
+Lancé par le job `bluemap-refs` de build.yml (mode=bluemap) : les runners
+GitHub Actions ont un accès Internet complet ; l'environnement de
+développement, lui, ne joint pas le serveur. Les PNG rendus sont commités
+dans docs/bluemap-refs/ pour analyse.
+
+Le script ne lève jamais d'exception globale : chaque échec (réseau, HTTP,
+décodage) est consigné dans docs/bluemap-refs/MANIFEST.txt, qui est toujours
+écrit et commité — y compris en échec total, pour pouvoir diagnostiquer
+depuis le repo ce que le runner a réellement vu.
 
 Formules (lues dans le code officiel BlueMap : webapp JS `Map.loadMapArea`,
 `TileLoader`, `LowresTileLoader`, `Utils.pathFromCoords` ; stockage Java
@@ -27,6 +33,7 @@ import math
 import struct
 import sys
 import time
+import traceback
 import urllib.error
 import urllib.request
 import zlib
@@ -61,21 +68,22 @@ def lowres_url(x, z):
 
 
 def download(url):
-    """(octets, statut HTTP) — les 404/204 deviennent (None, code), pas une exception."""
+    """(octets ou None, description du résultat). Ne lève jamais."""
+    last = "?"
     for attempt in range(3):
         try:
             req = urllib.request.Request(url, headers=UA)
             with urllib.request.urlopen(req, timeout=90) as r:
-                return r.read(), r.status
+                return r.read(), f"HTTP {r.status}"
         except urllib.error.HTTPError as e:
-            if e.code in (404, 204):
-                return None, e.code
-            last = e
-        except Exception as e:  # réseau : on réessaie
-            last = e
+            last = f"HTTP {e.code}"
+            if e.code in (404, 204, 403, 401):
+                return None, last
+        except Exception as e:
+            last = f"{type(e).__name__}: {e}"
         if attempt < 2:
             time.sleep(2 * (attempt + 1))
-    raise RuntimeError(f"échec téléchargement {url}: {last!r}")
+    return None, last
 
 
 def maybe_gunzip(data):
@@ -194,48 +202,58 @@ def main():
     OUT.mkdir(parents=True, exist_ok=True)
     manifest = ["Tuiles BlueMap BTE France — téléchargées par tools/bluemap_refs.py", ""]
     ok = 0
+
+    # Sonde de connectivité (même fichier que le fetch web a réussi à lire).
+    _raw, info = download(f"{BASE}/settings.json")
+    manifest += [f"sonde settings.json : {info}", ""]
+
     for name, (x, z) in SITES.items():
         # Hires (.prbm, repli .prbm.gz)
         url, tx, tz = hires_url(x, z)
-        raw, status = download(url)
+        raw, info = download(url)
         if raw is None:
-            raw, status2 = download(url + ".gz")
-            if raw is not None:
-                url, status = url + ".gz", status2
+            raw2, info2 = download(url + ".gz")
+            if raw2 is not None:
+                raw, info, url = raw2, info2, url + ".gz"
+            else:
+                info = f"{info} ; .gz : {info2}"
         if raw is None:
-            manifest.append(f"{name} hires tuile ({tx},{tz}) : ABSENTE ({url})")
-            print(f"{name} hires : absente")
+            manifest.append(f"{name} hires tuile ({tx},{tz}) : ÉCHEC ({info}) {url}")
         else:
-            data = maybe_gunzip(raw)
-            attrs, _idx, _grp = parse_prwm(data)
-            w, h, rgb = render_topdown(attrs)
-            dest = OUT / f"{name}-hires.png"
-            write_png(dest, w, h, rgb)
-            manifest.append(
-                f"{name} hires tuile ({tx},{tz}) : {url} -> {dest.name} "
-                f"({w}x{h}, {len(raw)} o téléchargés, {dest.stat().st_size} o PNG)"
-            )
-            print(f"{name} hires : {dest.name} ({w}x{h})")
-            ok += 1
+            try:
+                attrs, _idx, _grp = parse_prwm(maybe_gunzip(raw))
+                w, h, rgb = render_topdown(attrs)
+                dest = OUT / f"{name}-hires.png"
+                write_png(dest, w, h, rgb)
+                manifest.append(
+                    f"{name} hires tuile ({tx},{tz}) : {info} ({len(raw)} o) {url} "
+                    f"-> {dest.name} ({w}x{h}, {dest.stat().st_size} o PNG)"
+                )
+                ok += 1
+            except Exception:
+                manifest.append(f"{name} hires tuile ({tx},{tz}) : téléchargée ({info}) mais DÉCODAGE ÉCHOUE\n"
+                                + traceback.format_exc(limit=3))
         time.sleep(0.3)
 
         # Lowres lod1 (.png tel quel)
         url, tx, tz = lowres_url(x, z)
-        raw, status = download(url)
-        if raw is None or not raw.startswith(b"\x89PNG"):
-            manifest.append(f"{name} lowres tuile ({tx},{tz}) : ABSENTE ou non-PNG ({url}, HTTP {status})")
-            print(f"{name} lowres : absente/non-PNG")
+        raw, info = download(url)
+        if raw is None:
+            manifest.append(f"{name} lowres tuile ({tx},{tz}) : ÉCHEC ({info}) {url}")
+        elif not raw.startswith(b"\x89PNG"):
+            manifest.append(f"{name} lowres tuile ({tx},{tz}) : réponse non-PNG ({info}, {len(raw)} o) {url}")
         else:
             dest = OUT / f"{name}-lowres.png"
             dest.write_bytes(raw)
-            manifest.append(f"{name} lowres tuile ({tx},{tz}) : {url} -> {dest.name} ({len(raw)} o)")
-            print(f"{name} lowres : {dest.name} ({len(raw)} o)")
+            manifest.append(f"{name} lowres tuile ({tx},{tz}) : {info} ({len(raw)} o) {url} -> {dest.name}")
             ok += 1
         time.sleep(0.3)
 
+    manifest.append("")
+    manifest.append(f"{ok} tuile(s) récupérée(s) et rendue(s).")
     (OUT / "MANIFEST.txt").write_text("\n".join(manifest) + "\n", encoding="utf-8")
-    print(f"{ok} tuile(s) récupérée(s). Manifest : {OUT / 'MANIFEST.txt'}")
-    return 0 if ok else 1
+    print("\n".join(manifest))
+    return 0 if ok else 3
 
 
 if __name__ == "__main__":
