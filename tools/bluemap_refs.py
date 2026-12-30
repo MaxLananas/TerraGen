@@ -15,9 +15,12 @@ Formules (lues dans le code officiel BlueMap : webapp JS `Map.loadMapArea`,
 `TileLoader`, `LowresTileLoader`, `Utils.pathFromCoords` ; stockage Java
 `FileGridStorage.getItemPath`) :
 - chemins par chiffres : tuile (5026,-10273) -> x5/0/2/6/z-1/0/2/7/3
-- hires : tiles/0/...prbm, tuile = floor((coord - translate[2]) / 512)
-  (le settings du serveur donne tileSize [32,32] en chunks)
-- lowres lod1 : tiles/1/...png, tuile = floor(coord / 500)
+- lowres lod1 : tiles/1/...png, tuile = floor(coord / 500)  (vérifié : HTTP 200)
+- hires : tiles/0/...prbm — l'unité de tuile du serveur est incertaine
+  (settings tileSize [32,32] : chunks×16=512 ? blocs=32 ?). À 512 blocs,
+  toutes les tuiles sondées répondent 204 vide, Montmartre compris. Le
+  script sonde donc les unités candidates sur Montmartre et, si l'une
+  répond, télécharge une mosaïque hires par site.
 
 Le .prbm est un PRWM (cf. PRBMLoader.js / PRBMWriter.java) : attributs
 position (float32), normal (int8 normalisé), color (uint8), uv, ao,
@@ -29,6 +32,7 @@ de génération.
 """
 
 import gzip
+import io
 import math
 import struct
 import sys
@@ -61,11 +65,6 @@ def split_path(tx, tz):
     def sp(n):
         return ("-" if n < 0 else "") + "/".join(str(abs(n))) + "/"
     return ("x" + sp(tx) + "z" + sp(tz))[:-1]
-
-
-def hires_url(x, z):
-    tx, tz = math.floor((x - 2) / 512), math.floor((z - 2) / 512)
-    return f"{BASE}/tiles/0/{split_path(tx, tz)}.prbm", tx, tz
 
 
 def lowres_url(tx, tz):
@@ -171,14 +170,13 @@ def render_topdown(attrs):
 
     tris = []
     for t in range(0, nverts - 2, 3):
-        # normal.y du premier sommet (int8, échelle 127) : face supérieure ?
         if nrm[t * 3 + 1] < 89:  # ~0.7 : plats et pentes douces
             continue
         y = pos[t * 3 + 1]
         if pos[(t + 1) * 3 + 1] != y or pos[(t + 2) * 3 + 1] != y:
-            continue  # pas horizontal
+            continue
         tris.append((y, t))
-    tris.sort()  # du plus bas au plus haut : le plus haut gagne
+    tris.sort()
 
     for _y, t in tris:
         ax, az = pos[t * 3] - x0, pos[t * 3 + 2] - z0
@@ -210,44 +208,102 @@ def write_png(path, w, h, rgb):
     path.write_bytes(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(raw, 6)) + chunk(b"IEND", b""))
 
 
+# --- Hires : sonde d'unités puis mosaïque si une unité répond ----------------
+
+def hires_try(x, z, unite, translate):
+    """Essaie les deux suffixes pour une cellule ; (octets|None, url, info)."""
+    tx = math.floor((x - translate) / unite)
+    tz = math.floor((z - translate) / unite)
+    base = f"{BASE}/tiles/0/{split_path(tx, tz)}"
+    for suffix in (".prbm", ".prbm.gz"):
+        raw, info = download(base + suffix)
+        if raw is not None:
+            return raw, base + suffix, info
+        last = info
+    return None, base + ".prbm", last
+
+
+def probe_hires(manifest):
+    """Cherche l'unité de tuile hires sur Montmartre (startPos, zone sûre)."""
+    x, z = SITES["montmartre-temoin"]
+    candidates = [(512, 2), (32, 2), (32, 0), (256, 2), (1024, 2)]
+    for unite, tr in candidates:
+        raw, url, info = hires_try(x, z, unite, tr)
+        manifest.append(f"sonde hires Montmartre unité={unite} translate={tr} : "
+                        f"{'TROUVÉE ' if raw else 'absente '}{info} {url}"
+                        + (f" ({len(raw)} o)" if raw else ""))
+        if raw:
+            return unite, tr, raw
+        time.sleep(0.3)
+    return None
+
+
+def hires_mosaic(name, x, z, unite, translate, first_raw, manifest):
+    """Tuiles couvrant ~384×384 blocs autour du point, rendues et assemblées."""
+    span = 384
+    tx0 = math.floor((x - span // 2 - translate) / unite)
+    tz0 = math.floor((z - span // 2 - translate) / unite)
+    n = math.ceil(span / unite)
+    cells = {}
+    got = 0
+    for j in range(n):
+        for i in range(n):
+            tx, tz = tx0 + i, tz0 + j
+            base = f"{BASE}/tiles/0/{split_path(tx, tz)}"
+            raw = None
+            for suffix in (".prbm", ".prbm.gz"):
+                raw, _info = download(base + suffix)
+                if raw is not None:
+                    break
+            if raw is None:
+                continue
+            try:
+                attrs, _i, _g = parse_prwm(maybe_gunzip(raw))
+                w, h, rgb = render_topdown(attrs)
+                cells[(i, j)] = (w, h, rgb)
+                got += 1
+            except Exception:
+                manifest.append(f"{name} hires mosaïque tuile ({tx},{tz}) : décodage échoué")
+            time.sleep(0.15)
+    if not cells:
+        manifest.append(f"{name} hires mosaïque : aucune tuile décodable")
+        return 0
+    if Image is not None:
+        canvas = Image.new("RGB", (n * unite, n * unite), (0, 0, 0))
+        for (i, j), (w, h, rgb) in cells.items():
+            tile = Image.frombytes("RGB", (w, h), rgb).resize((unite, unite), Image.NEAREST)
+            canvas.paste(tile, (i * unite, j * unite))
+        dest = OUT / f"{name}-hires.png"
+        canvas.save(dest)
+        manifest.append(f"{name} hires mosaïque (unité {unite}) -> {dest.name} ({dest.stat().st_size} o, {got}/{n*n} tuiles)")
+    else:
+        manifest.append(f"{name} hires mosaïque : {got} tuiles décodées mais PIL absent, rendus non sauvés")
+    return got
+
+
 def main():
     OUT.mkdir(parents=True, exist_ok=True)
     manifest = ["Tuiles BlueMap BTE France — téléchargées par tools/bluemap_refs.py", ""]
     ok = 0
 
-    # Sonde de connectivité (même fichier que le fetch web a réussi à lire).
     _raw, info = download(f"{BASE}/settings.json")
     manifest += [f"sonde settings.json : {info}", ""]
 
-    for name, (x, z) in SITES.items():
-        # Hires (.prbm, repli .prbm.gz)
-        url, tx, tz = hires_url(x, z)
-        raw, info = download(url)
-        if raw is None:
-            raw2, info2 = download(url + ".gz")
-            if raw2 is not None:
-                raw, info, url = raw2, info2, url + ".gz"
-            else:
-                info = f"{info} ; {url}.gz : {info2}"
-        if raw is None:
-            manifest.append(f"{name} hires tuile ({tx},{tz}) : ABSENTE ({info})")
-        else:
-            try:
-                attrs, _idx, _grp = parse_prwm(maybe_gunzip(raw))
-                w, h, rgb = render_topdown(attrs)
-                dest = OUT / f"{name}-hires.png"
-                write_png(dest, w, h, rgb)
-                manifest.append(
-                    f"{name} hires tuile ({tx},{tz}) : {info} ({len(raw)} o) {url} "
-                    f"-> {dest.name} ({w}x{h}, {dest.stat().st_size} o PNG)"
-                )
+    # Hires d'abord : trouver l'unité, puis rendre les mosaïques.
+    found = probe_hires(manifest)
+    manifest.append("")
+    if found:
+        unite, tr, _raw0 = found
+        for name, (x, z) in SITES.items():
+            got = hires_mosaic(name, x, z, unite, tr, _raw0, manifest)
+            if got:
                 ok += 1
-            except Exception:
-                manifest.append(f"{name} hires tuile ({tx},{tz}) : téléchargée ({info}) mais DÉCODAGE ÉCHOUE\n"
-                                + traceback.format_exc(limit=3))
-        time.sleep(0.3)
+            time.sleep(0.3)
+    else:
+        manifest.append("hires : aucune unité candidate ne répond (204 partout) — le serveur ne sert pas de .prbm")
 
-        # Lowres lod1 : grille 3x3 autour du point, assemblée en une image.
+    # Lowres lod1 : grille 3x3 autour de chaque point, assemblée.
+    for name, (x, z) in SITES.items():
         ctx, ctz = math.floor(x / 500), math.floor(z / 500)
         tiles = {}
         for dz in (-1, 0, 1):
@@ -265,13 +321,11 @@ def main():
                         (OUT / f"{name}-lowres.png").write_bytes(raw)
                         manifest.append(f"{name} lowres centre ({txx},{tzz}) : {info} ({len(raw)} o)")
                         ok += 1
-                time.sleep(0.3)
-        if Image is not None and len(tiles) >= 1:
-            size = 500
-            canvas = Image.new("RGB", (3 * size, 3 * size), (0, 0, 0))
-            import io
+                time.sleep(0.2)
+        if Image is not None and tiles:
+            canvas = Image.new("RGB", (1500, 1500), (0, 0, 0))
             for (dx, dz), raw in tiles.items():
-                canvas.paste(Image.open(io.BytesIO(raw)), ((dx + 1) * size, (dz + 1) * size))
+                canvas.paste(Image.open(io.BytesIO(raw)), ((dx + 1) * 500, (dz + 1) * 500))
             dest = OUT / f"{name}-lowres3x3.png"
             canvas.save(dest)
             manifest.append(f"{name} lowres 3x3 assemblée -> {dest.name} ({dest.stat().st_size} o, {len(tiles)}/9 tuiles)")
@@ -282,7 +336,7 @@ def main():
             manifest.append(f"{name} lowres : tuiles individuelles sauvées (PIL absent, pas d'assemblage)")
 
     manifest.append("")
-    manifest.append(f"{ok} tuile(s) centrale(s)/hires récupérée(s).")
+    manifest.append(f"{ok} rendu(s) OK (centres lowres + mosaïques hires éventuelles).")
     (OUT / "MANIFEST.txt").write_text("\n".join(manifest) + "\n", encoding="utf-8")
     print("\n".join(manifest))
     return 0 if ok else 3
