@@ -92,27 +92,63 @@ Lecture :
 - `startPos` : point de vue d'ouverture (secteur Montmartre, cf. section 4).
 - Vues perspective, plate et vol libre toutes actives.
 
-## 6. Tuiles : schéma officiel, et ce qui n'a pas pu être vérifié ici
+## 6. Tuiles : formule exacte (code officiel) et URLs des lieux de référence
 
-Schéma documenté du projet BlueMap (webapp officielle) : sous
-`<webroot>/maps/<map-id>/`, les tuiles haute résolution sont des fichiers
-`.prbm` (binaires, servis gzippés) rangés par niveau de détail et coordonnées
-de tuile, un `textures.json.gz` indexe les textures de blocs, et le fond
-basse résolution est servi en PNG. Une tuile absente répond 204.
+Les deux moitiés du projet BlueMap concordent, lues dans le code source
+officiel (dépôt `BlueMap-Minecraft/BlueMap`, cloné et lu pour cette analyse) :
 
-**Tenté et non concluant depuis l'environnement d'analyse** : deux URLs de
-tuiles devinées d'après ce schéma (`tiles/1/x1116/z-1769.png` en basse
-résolution vers Tours-centre, `tiles/0/x5028/z-10272.prbm` pour la tuile
-contenant Goury à raison de 512 blocs/tuile) ont toutes deux répondu
-**HTTP 500**. Le viewer exige en outre JavaScript + WebGL : un fetch simple
-ne rend que la liste brute des POI (identique quelle que soit l'ancre —
-vérifié sur deux ancres différentes), aucun pixel 3D.
+- **Écriture** (plugin Java — `FileMapStorage`, `FileGridStorage.getItemPath`) :
+  hires sous `tiles/0/` en `.prbm` (suffixe `.gz` si compression activée),
+  lowres sous `tiles/<lod>/` en `.png`. Le chemin encode les coordonnées de
+  tuile chiffre par chiffre : la chaîne `"x" + tx + "z" + tz` est découpée
+  après chaque chiffre, chaque fragment devient un dossier, le dernier est le
+  nom du fichier. Ex. tuile (5026, −10273) → `x5/0/2/6/z-1/0/2/7/3.prbm`.
+- **Lecture** (webapp JS — `Map.loadMapArea`, `TileLoader`, `LowresTileLoader`,
+  `Utils.pathFromCoords`/`splitNumberToPath`, même découpage par chiffres) :
+  - hires : `tx = floor((x − translate.x) / tileSize.x)`. Le `settings.json`
+    du serveur donne `tileSize [32,32]` : c'est le format historique BlueMap,
+    en **chunks** — 32 chunks = 512 blocs par tuile, avec `translate [2,2]`
+    lui aussi issu du settings. (La branche de développement actuelle du
+    webapp est en migration de format sur ce point ; pour le couple
+    plugin/webapp déployé sur ce serveur, dont le settings est en chunks,
+    l'unité des tuiles sur disque est 512 blocs — seule lecture cohérente avec
+    une carte fonctionnelle.)
+  - lowres : `tx = floor(x / (500 × 5^(lod−1)))`, lod 1 à 3 — 500 blocs/tuile
+    en lod1, ×5 par niveau.
 
-Conclusion honnête : le schéma ci-dessus est celui du projet BlueMap, mais
-je n'ai **pas** confirmé pixel par pixel les tuiles de ce serveur précis, et
-aucune capture BlueMap n'a pu être produite ici. L'observation fine des
-textures BTE (section 8) se fait en ouvrant les ancres de la section 3 dans
-un navigateur réel.
+URLs calculées pour les lieux de référence (tuile contenant le point ;
+préfixe commun `https://map.btefrance.fr/maps/btefrance`) :
+
+| Lieu | Hires (`.prbm`, à rendre via le viewer) | Lowres lod1 (`.png`, ouvrable comme image) |
+|---|---|---|
+| Serpent d'océan | `tiles/0/x4/7/9/3/z-9/7/5/9.prbm` | `tiles/1/x4/9/0/8/z-9/9/9/4.png` |
+| Pont du Gard | `tiles/0/x5/5/3/7/z-8/6/9/3.prbm` | `tiles/1/x5/6/7/0/z-8/9/0/2.png` |
+| Phare de Goury | `tiles/0/x5/0/2/6/z-1/0/2/7/3.prbm` | `tiles/1/x5/1/4/7/z-1/0/5/1/9.png` |
+
+Lod2/lod3 par la même formule (ex. Goury : `tiles/2/x1/0/2/9/z-2/1/0/4.png`,
+`tiles/3/x2/0/5/z-4/2/1.png`). Mes premiers essais devinaient
+`tiles/1/x1116/z-1769.png` et `tiles/0/x5028/z-10272.prbm` : ni le découpage
+par chiffres ni les coordonnées de tuile n'étaient bons — d'où les 500.
+
+**Récupération depuis cet environnement : limite démontrée, pas devinée.**
+Le sandbox ne joint pas le serveur en direct (réseau limité à
+GitHub/PyPI/npm ; curl vers `map.btefrance.fr` = échec SSL, y compris sur le
+`settings.json` pourtant fetchable). Tout passe donc par l'outil de fetch
+web, dont le comportement a été calibré par contrôles :
+
+- fichier texte existant (`settings.json`) → contenu rendu ;
+- fichier texte inexistant (contrôle inventé) → erreur générique ;
+- **tout contenu binaire → HTTP 500**, qu'il existe (icône POI
+  `assets/icons/yellow.png`, certaine) ou non (icône inventée), y compris les
+  tuiles aux URLs ci-dessus, testées une à une.
+
+Le fetch rejette donc les binaires sans distinguer existence et absence : il
+ne peut ni confirmer ni montrer une tuile. Les URLs ci-dessus sont calculées
+depuis le code officiel et les settings réels du serveur — formule certaine,
+contenu non observé ici. Les PNG lowres s'ouvrent directement comme images
+dans un navigateur ; pour les `.prbm`, passer par les ancres du viewer
+(section 3). L'observation directe des tuiles exige un navigateur réel
+(WebGL) ou un accès réseau direct au serveur.
 
 ## 7. Points d'intérêt observés
 
