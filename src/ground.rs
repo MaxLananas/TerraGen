@@ -1213,7 +1213,7 @@ pub fn paint(site: &Site, catalog: &Catalog, early: Early, report: Report) -> Re
     let off = |mask: Vec<bool>| water::shores(&mask.iter().map(|m| !m).collect::<Vec<_>>(), field.w);
     let to_water = off(water.cells.iter().map(|p| p.is_some_and(|p| !p.swimming)).collect());
     let to_sand = off(sandy);
-    for i in (0..n).filter(|&i| water.cells[i].is_some_and(|p| !p.swimming)) {
+    for i in (0..n).filter(|&i| wet[i]) {
         if let (Some(p), Some((far, _))) = (water.cells[i].as_mut(), to_sand[i]) {
             p.dig(p.depth().min(0.5 + BEACH_SLOPE * (far - 1.)));
         }
