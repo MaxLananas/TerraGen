@@ -103,6 +103,9 @@ Zones de référence :
 - Pas de LiDAR HD partout (Belle-Île par exemple) : l'ancien relief est fusionné dans les mêmes grilles, mais il est faux de plusieurs mètres sur l'eau. Là (`Site::coarse`), c'est CoSIA qui situe la mer.
 - `Scene::y_range` doit couvrir tout nouveau bloc ajouté.
 - Hors de la sélection, le `.schem` contient de l'air : le collage se fait avec `//paste -o -a`, sinon l'air efface les alentours.
+- Carte BTE France (BlueMap) : voir `docs/bluemap-bte-france.md`. Ancres décodées (Serpent d'océan, Pont du Gard — son ancre est la caméra, pas le monument), coordonnées BTE du phare de Goury (2573687, −5259407) et des lieux de référence, `settings.json` réel du serveur. Les tuiles `.prbm` n'ont pas pu être vérifiées depuis l'environnement restreint (HTTP 500, binaire illisible en fetch) : ne pas affirmer un schéma de tuiles non confirmé.
+- Règle BTE texture/couleur : les blocs se choisissent par texture et couleur, jamais par fonction (`palette.rs` mesure la couleur OKLab, c'est déjà aligné). Les blocs du texturing Serpent (`suspicious_sand` dusted, `fletching_table`, `chiseled_bookshelf`) sont exclus du catalogue (`EXCLUDED`) : ne les admettre qu'après validation visuelle sur captures, pas à l'aveugle.
+- Vitesse CI : `build.yml` cache `target` avec repli même-version de Rust (`restore-keys`) et lie avec mold ; ne pas revenir à `--workspace` (mc-exporter n'a aucun test, ce serait compiler du code mort pour rien). `release.yml` teste la release de façon ciblée (`-p terragen --lib --test projection`) et contrôle les exemples après le build. Mesuré : build à cache chaud 46 s, release Linux ~6 min, Windows ~5 min. Le `codegen-units = 1` du profil release reste voulu pour le binaire publié.
 
 ## Conventions
 
