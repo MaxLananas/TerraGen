@@ -3,21 +3,12 @@ Tuiles BlueMap BTE France — téléchargées par tools/bluemap_refs.py
 sonde settings.json : HTTP 200
 
 sonde hires Montmartre unité=512 translate=2 : absente HTTP 204 (vide) https://map.btefrance.fr/maps/btefrance/tiles/0/x5/5/7/0/z-9/8/7/0.prbm
-sonde hires Montmartre unité=32 translate=2 : TROUVÉE HTTP 200 (233664 o) https://map.btefrance.fr/maps/btefrance/tiles/0/x8/9/1/2/5/z-1/5/7/9/0/6.prbm — DÉCODAGE ÉCHOUE
-Traceback (most recent call last):
-  File "/home/runner/work/TerraGen/TerraGen/tools/bluemap_refs.py", line 240, in probe_hires
-    parse_prwm(maybe_gunzip(raw))
-  File "/home/runner/work/TerraGen/TerraGen/tools/bluemap_refs.py", line 155, in parse_prwm
-    material, start, count = struct.unpack_from(f"{e}ii", data, pos)
-    ^^^^^^^^^^^^^^^^^^^^^^
-ValueError: not enough values to unpack (expected 3, got 2)
+sonde hires Montmartre unité=32 translate=2 : TROUVÉE HTTP 200 (233664 o) https://map.btefrance.fr/maps/btefrance/tiles/0/x8/9/1/2/5/z-1/5/7/9/0/6.prbm — décodage OK
 
-
-décodage impossible en CI : bruts sauvés pour débugage local, mosaïques sautées
-serpent hires brut sauvé : docs/bluemap-refs/raw/serpent.prbm (1578648 o, HTTP 200)
-pont-du-gard hires brut sauvé : docs/bluemap-refs/raw/pont-du-gard.prbm (4557000 o, HTTP 200)
-phare-de-goury hires brut sauvé : docs/bluemap-refs/raw/phare-de-goury.prbm (356484 o, HTTP 200)
-montmartre-temoin hires brut sauvé : docs/bluemap-refs/raw/montmartre-temoin.prbm (233664 o, HTTP 200)
+serpent hires mosaïque (unité 32) -> serpent-hires.png (10830 o, 144/144 tuiles)
+pont-du-gard hires mosaïque (unité 32) -> pont-du-gard-hires.png (64798 o, 144/144 tuiles)
+phare-de-goury hires mosaïque (unité 32) -> phare-de-goury-hires.png (3982 o, 144/144 tuiles)
+montmartre-temoin hires mosaïque (unité 32) -> montmartre-temoin-hires.png (22891 o, 144/144 tuiles)
 serpent lowres centre (4908,-9994) : HTTP 200 (60033 o)
 serpent lowres 3x3 assemblée -> serpent-lowres3x3.png (278145 o, 9/9 tuiles)
 pont-du-gard lowres centre (5670,-8902) : HTTP 200 (275937 o)
@@ -27,4 +18,4 @@ phare-de-goury lowres 3x3 assemblée -> phare-de-goury-lowres3x3.png (86724 o, 9
 montmartre-temoin lowres centre (5704,-10106) : HTTP 200 (67662 o)
 montmartre-temoin lowres 3x3 assemblée -> montmartre-temoin-lowres3x3.png (558041 o, 9/9 tuiles)
 
-4 rendu(s) OK (centres lowres + mosaïques hires éventuelles).
+8 rendu(s) OK (centres lowres + mosaïques hires éventuelles).
