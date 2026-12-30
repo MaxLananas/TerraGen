@@ -2,38 +2,17 @@ Tuiles BlueMap BTE France — téléchargées par tools/bluemap_refs.py
 
 sonde settings.json : HTTP 200
 
-serpent hires tuile (4793,-9759) : téléchargée (HTTP 204) mais DÉCODAGE ÉCHOUE
-Traceback (most recent call last):
-  File "/home/runner/work/TerraGen/TerraGen/tools/bluemap_refs.py", line 224, in main
-    attrs, _idx, _grp = parse_prwm(maybe_gunzip(raw))
-                        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-  File "/home/runner/work/TerraGen/TerraGen/tools/bluemap_refs.py", line 101, in parse_prwm
-    version, flags = data[0], data[1]
-                     ~~~~^^^
-IndexError: index out of range
+serpent hires tuile (4793,-9759) : ABSENTE (HTTP 204 (vide) ; https://map.btefrance.fr/maps/btefrance/tiles/0/x4/7/9/3/z-9/7/5/9.prbm.gz : HTTP 204 (vide))
+serpent lowres centre (4908,-9994) : HTTP 200 (60033 o)
+serpent lowres 3x3 assemblée -> serpent-lowres3x3.png (278145 o, 9/9 tuiles)
+pont-du-gard hires tuile (5537,-8693) : ABSENTE (HTTP 204 (vide) ; https://map.btefrance.fr/maps/btefrance/tiles/0/x5/5/3/7/z-8/6/9/3.prbm.gz : HTTP 204 (vide))
+pont-du-gard lowres centre (5670,-8902) : HTTP 200 (275937 o)
+pont-du-gard lowres 3x3 assemblée -> pont-du-gard-lowres3x3.png (332433 o, 9/9 tuiles)
+phare-de-goury hires tuile (5026,-10273) : ABSENTE (HTTP 204 (vide) ; https://map.btefrance.fr/maps/btefrance/tiles/0/x5/0/2/6/z-1/0/2/7/3.prbm.gz : HTTP 204 (vide))
+phare-de-goury lowres centre (5147,-10519) : HTTP 200 (22134 o)
+phare-de-goury lowres 3x3 assemblée -> phare-de-goury-lowres3x3.png (86724 o, 9/9 tuiles)
+montmartre-temoin hires tuile (5570,-9870) : ABSENTE (HTTP 204 (vide) ; https://map.btefrance.fr/maps/btefrance/tiles/0/x5/5/7/0/z-9/8/7/0.prbm.gz : HTTP 204 (vide))
+montmartre-temoin lowres centre (5704,-10106) : HTTP 200 (67662 o)
+montmartre-temoin lowres 3x3 assemblée -> montmartre-temoin-lowres3x3.png (558041 o, 9/9 tuiles)
 
-serpent lowres tuile (4908,-9994) : HTTP 200 (60033 o) https://map.btefrance.fr/maps/btefrance/tiles/1/x4/9/0/8/z-9/9/9/4.png -> serpent-lowres.png
-pont-du-gard hires tuile (5537,-8693) : téléchargée (HTTP 204) mais DÉCODAGE ÉCHOUE
-Traceback (most recent call last):
-  File "/home/runner/work/TerraGen/TerraGen/tools/bluemap_refs.py", line 224, in main
-    attrs, _idx, _grp = parse_prwm(maybe_gunzip(raw))
-                        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-  File "/home/runner/work/TerraGen/TerraGen/tools/bluemap_refs.py", line 101, in parse_prwm
-    version, flags = data[0], data[1]
-                     ~~~~^^^
-IndexError: index out of range
-
-pont-du-gard lowres tuile (5670,-8902) : HTTP 200 (275937 o) https://map.btefrance.fr/maps/btefrance/tiles/1/x5/6/7/0/z-8/9/0/2.png -> pont-du-gard-lowres.png
-phare-de-goury hires tuile (5026,-10273) : téléchargée (HTTP 204) mais DÉCODAGE ÉCHOUE
-Traceback (most recent call last):
-  File "/home/runner/work/TerraGen/TerraGen/tools/bluemap_refs.py", line 224, in main
-    attrs, _idx, _grp = parse_prwm(maybe_gunzip(raw))
-                        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-  File "/home/runner/work/TerraGen/TerraGen/tools/bluemap_refs.py", line 101, in parse_prwm
-    version, flags = data[0], data[1]
-                     ~~~~^^^
-IndexError: index out of range
-
-phare-de-goury lowres tuile (5147,-10519) : HTTP 200 (22134 o) https://map.btefrance.fr/maps/btefrance/tiles/1/x5/1/4/7/z-1/0/5/1/9.png -> phare-de-goury-lowres.png
-
-3 tuile(s) récupérée(s) et rendue(s).
+4 tuile(s) centrale(s)/hires récupérée(s).
