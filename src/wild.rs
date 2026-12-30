@@ -106,6 +106,12 @@ pub fn sort(land: &Land) -> Vec<Option<Wild>> {
     wild
 }
 
+/// Un sable sec ou mouillé sur la photo aérienne : clair, et chaud (le bleu du jaune-rouge prime sur le vert).
+/// L'eau, l'herbe et l'ombre ne le sont jamais ; une terre claire peut l'être, le relief et la rive tranchent ensuite.
+pub fn photo_sand(c: Lab) -> bool {
+    c[0] > 52. && c[2] > 1.6 && c[1] > -0.6
+}
+
 /// Plage : ce qui monte doucement depuis la mer sans être construit, même au pied d'une ville.
 /// `open` : ni bâti, ni voie, et d'une classe qui peut être du sable ; `sea` : la mer, à l'altitude `level`.
 pub fn beach(field: &Field, ground: &[f64], slope: &[f64], open: &[bool], sea: &[bool], level: f64) -> Vec<bool> {
@@ -127,6 +133,55 @@ pub fn beach(field: &Field, ground: &[f64], slope: &[f64], open: &[bool], sea: &
             }
         }
         edge = next;
+    }
+    field.keep(&found, 100)
+}
+
+/// Banc de sable de rivière ou de lac, lu sur la photo : nappe claire et chaude, en pente douce, qui touche
+/// l'eau et ne monte pas à plus de sept mètres au-dessus d'elle. Le contour de la carte noie les bancs bas ;
+/// la photo, prise à un niveau plus bas, les montre à sec. `level` est le niveau de la colonne d'eau
+/// d'origine de chaque cellule, ou `i32::MIN` hors de l'eau. Seules les grandes nappes sont gardées :
+/// un sol clair de ville ou un chemin restent du sol clair.
+pub fn sandbanks(
+    field: &Field,
+    ground: &[f64],
+    slope: &[f64],
+    open: &[bool],
+    sand: &[bool],
+    water: &[bool],
+    level: &[i32],
+) -> Vec<bool> {
+    const HIGH: f64 = 7.;
+    const FAR: usize = 250;
+    let n = open.len();
+    let gentle = |i: usize, lv: i32| {
+        open[i]
+            && sand[i]
+            && slope[i] < REPOSE
+            && ground[i] < lv as f64 + HIGH
+            && ground[i] > lv as f64 - 2.
+    };
+    let mut found = vec![false; n];
+    let mut edge: Vec<(usize, i32)> = (0..n).filter(|&i| water[i] && level[i] != i32::MIN).map(|i| (i, level[i])).collect();
+    for &(i, lv) in &edge {
+        if gentle(i, lv) {
+            found[i] = true;
+        }
+    }
+    for _ in 0..FAR {
+        let mut next = Vec::new();
+        for &(i, lv) in &edge {
+            for j in crate::ground::neighbours(field, i) {
+                if !found[j] && gentle(j, lv) {
+                    found[j] = true;
+                    next.push((j, lv));
+                }
+            }
+        }
+        edge = next;
+        if edge.is_empty() {
+            break;
+        }
     }
     field.keep(&found, 100)
 }
@@ -154,7 +209,12 @@ pub fn shore(blocks: &[Block], photo: Lab) -> Option<Shore<'_>> {
         [photo[0].clamp(68., 84.), (1.3 * photo[1]).clamp(0.4, 0.8), (2. * photo[2]).clamp(7., 8.)]
     };
     let near = |b: &&Block, gap: f64| (b.color[1] - color[1]).hypot(b.color[2] - color[2]) < gap;
-    let plain = |b: &&Block| b.motif < 5. && (pebbles || b.grain < 4.2) && !shiny(b) && !built(b);
+    // Le sable de la photo est moucheté (grains, coquilles, sable mouillé) : un bloc un peu grainé de la même
+    // teinte rend ce grain, là où un dégradé de blocs lisses ferait des bandes de couleur unie. Les galets,
+    // eux, restent lisses et comptés par leur clarté.
+    let plain = |b: &&Block| {
+        b.motif < if pebbles { 5. } else { 8. } && (pebbles || b.grain < 7.) && !shiny(b) && !built(b)
+    };
     // Du sable sec au sable mouillé, puis au fond de l'eau.
     let range = |b: &&Block| (color[0] - 38. ..color[0] + 8.).contains(&b.color[0]);
     let same = |gap: f64| blocks.iter().filter(|b| plain(b) && range(b) && near(b, gap)).collect::<Vec<_>>();
@@ -310,6 +370,55 @@ mod tests {
         let found = beach(&field, &ground, &slope, &open, &sea, 0.);
         assert!((0..1600).all(|i| found[i] == (10..29).contains(&row(i))));
         assert!(!beach(&field, &ground, &slope, &open, &[false; 1600], 0.).contains(&true), "sans mer");
+    }
+
+    #[test]
+    fn sable_sur_la_photo() {
+        assert!(photo_sand([80., 0., 8.]), "sec");
+        assert!(photo_sand([58., 1., 4.]), "mouillé");
+        assert!(!photo_sand([45., -6., 10.]), "herbe sombre");
+        assert!(!photo_sand([70., -2., -6.]), "eau");
+        assert!(!photo_sand([70., -8., 2.]), "végétation");
+        assert!(!photo_sand([90., 0., 0.]), "blanc neutre");
+    }
+
+    #[test]
+    fn banc_de_riviere_lu_sur_la_photo() {
+        let field = Field { w: 40, l: 40 };
+        let row = |i: usize| i / 40;
+        let ground: Vec<f64> = (0..1600).map(|i| (row(i) as f64 - 9.) * 0.2).collect();
+        let slope = vec![0.1; 1600];
+        let water: Vec<bool> = (0..1600).map(|i| row(i) < 10).collect();
+        let level: Vec<i32> = (0..1600).map(|i| if row(i) < 10 { 0 } else { i32::MIN }).collect();
+        // Dix rangées de sable au bord de l'eau, puis une autre nappe loin de toute rive.
+        let sand: Vec<bool> = (0..1600).map(|i| (10..20).contains(&row(i)) || (25..35).contains(&row(i))).collect();
+        let found = sandbanks(&field, &ground, &slope, &vec![true; 1600], &sand, &water, &level);
+        assert!((0..1600).all(|i| found[i] == (10..20).contains(&row(i))), "la rive oui, le champ non");
+        // Une petite nappe de moins de cent blocs n'est pas une plage.
+        let sand: Vec<bool> = (0..1600).map(|i| (10..12).contains(&row(i))).collect();
+        let found = sandbanks(&field, &ground, &slope, &vec![true; 1600], &sand, &water, &level);
+        assert!(!found.contains(&true), "80 blocs : trop petit");
+    }
+
+    #[test]
+    fn le_grain_du_sable_reste_dans_le_degrade() {
+        let block = |name: &str, color: Lab, grain: f64, motif: f64| Block {
+            state: format!("minecraft:{name}"),
+            color,
+            grain,
+            motif,
+            uniform: true,
+        };
+        let blocks = [
+            block("sand", [82., 0.3, 7.5], 2., 2.),
+            block("grainy_sand", [80., 0.5, 7.8], 6.5, 7.),
+            block("pale_sand", [76., 0.4, 7.6], 3., 2.),
+            block("wet_sand", [72., 0.8, 7.2], 3., 2.),
+            block("pink_sand", [80., 4., 4.], 2., 2.),
+        ];
+        let found = shore(&blocks, [82., 0.3, 7.5]).unwrap();
+        assert!(found.blocks.iter().any(|b| b.state.contains("grainy")), "le grainé entre");
+        assert!(!found.blocks.iter().any(|b| b.state.contains("pink")), "la teinte reste seule juge");
     }
 
     #[test]

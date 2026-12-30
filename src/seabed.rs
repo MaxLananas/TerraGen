@@ -287,7 +287,7 @@ pub fn tide(
 
 /// Un sable, même mouillé, reste chaud ; l'eau et l'écume ne le sont jamais.
 fn is_sand(c: Lab) -> bool {
-    c[0] > 52. && c[2] > 1.6 && c[1] > -0.6
+    wild::photo_sand(c)
 }
 
 /// Relief où le SHOM corrige un relevé trop ancien, et les colonnes que la mer découvre à ce niveau.
@@ -337,6 +337,8 @@ pub struct Floor<'a> {
     pub warm: bool,
     /// Clarté du sable sec de la plage.
     pub sand: f64,
+    /// Distance à la plage ou au banc de sable à sec le plus proche, en blocs ; sans plaque, très loin.
+    pub shore: &'a [f64],
 }
 
 impl Floor<'_> {
@@ -397,6 +399,11 @@ impl Floor<'_> {
                 // Du limon clair au bord, de la vase sombre au milieu ; un torrent ne garde que ses cailloux.
                 if torrent[i] || wide + 0.6 * wave > 0.42 {
                     return Some((Matter::Gravel, 61. - 2.5 * depth + 14. * wave));
+                }
+                // Le banc à sec sur la photo se prolonge sous l'eau, peu profond : même matière, à peine
+                // foncée. Sans plage ni banc à portée, le lit reste limoneux comme avant.
+                if depth <= 3.5 && self.shore[i] <= 6. + 4. * depth {
+                    return Some((Matter::Sand, (self.sand - 6. - 3. * depth + 8. * wave + 4. * wide).max(48.)));
                 }
                 return Some((Matter::Mud, 60. - 4.2 * depth + 12. * wave + 8. * wide));
             }
@@ -591,6 +598,29 @@ mod tests {
         };
         let (fixed, _) = uncover(&site, &Field { w, l: 40 }, &vec![false; n], &bed, 0.);
         assert!((0..n).all(|i| fixed[i] == if shore(i) { 2. } else { 30. }));
+    }
+
+    #[test]
+    fn lit_de_riviere_pres_d_un_banc() {
+        let field = Field { w: 20, l: 20 };
+        let n = 400;
+        let pools = vec![Some(Pool { level: 10, bed: 8, half: false, swimming: false }); n];
+        let (salt, photo, rocky) = (vec![false; n], vec![[0.; 3]; n], vec![false; n]);
+        let floor = |shore: &[f64]| Floor {
+            field: &field,
+            pools: &pools,
+            salt: &salt,
+            bed: None,
+            photo: &photo,
+            rocky: &rocky,
+            warm: false,
+            sand: 80.,
+            shore,
+        };
+        let near = floor(&vec![1.; n]).sort();
+        assert!(near.iter().any(|m| m.is_some_and(|(m, _)| m == Matter::Sand)), "près du banc, du sable");
+        let far = floor(&vec![f64::MAX; n]).sort();
+        assert!(far.iter().all(|m| m.is_none_or(|(m, _)| m != Matter::Sand)), "loin du banc, pas de sable");
     }
 
     #[test]

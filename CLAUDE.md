@@ -27,6 +27,8 @@ VUE_HAUT=9 ./target/release/examples/vue <in.schem> <out.png> 200 30 6
 TERRAGEN_FACADES=<dossier existant> ./target/release/terragen gen ...
 # Élévation de chaque pont : les deux faces relevées, puis ce qui est construit
 TERRAGEN_PONTS=<dossier existant> ./target/release/terragen gen ...
+# Photo satellite superposée aux bancs de sable détectés : bancs retenus en magenta, nappes de sable en jaune
+TERRAGEN_PLAGES=<dossier existant> ./target/release/terragen gen ...
 # Sans l'eau, pour voir le fond
 VUE_SEC=1 ./target/release/examples/vue <in.schem> <out.png> 0 89 1.5
 # Où passe le temps, étape par étape et serveur par serveur
@@ -92,6 +94,7 @@ Zones de référence :
 - D'où `photo::choose` : les photos se choisissent mur par mur avant le téléchargement. Ne pas tout redemander.
 - Sous un pont, le LiDAR voit aussi les camions (jusqu'à 4,5 m), les bateaux et les arbres : voir `TRUCK` et le test `piles_relevees_seulement`.
 - Ponts en maçonnerie : les piles se lisent aux avant-becs (en plan), les arches s'ajustent sur les points de rive, et les demi-lunes du parapet trahissent des piles cachées. Un bateau arrêté sous l'arche ressemble à une pile. Après une retouche, revoir les ponts de l'île de la Cité, Chaumont, Garabit, Pont de Pierre et Aquitaine.
+- Bancs de rivière (Loire, Gardon) : ni la mer (`salt`) ni le SHOM ne les voient ; le sable à sec se lit sur la photo (clair et chaud), en pente douce, en nappe d'au moins 100 blocs au bord de l'eau, et le LiDAR tranche ce que le contour BD TOPO noie. Le lit prolonge la plage en eau peu profonde, en sable seulement à portée d'une plage ou d'un banc. Après une retouche, revoir l'île Aucard à Tours et le Pont du Gard, puis vérifier que Montmartre, les plages de mer (Saint-Malo, Nice) et la dune du Pilat ne changent pas.
 - Nature : CoSIA range roche, sable et éboulis ensemble (« sol nu »), lit une falaise à l'ombre comme de l'eau et un tablier de pont comme du sol dur. C'est le relief qui tranche (`wild::sort`). Après une retouche, revoir Étretat, Ploumanac'h, l'aiguille du Midi, la dune du Pilat, Millau et des plages de ville (Biarritz, Saint-Malo, Nice) ; Montmartre ne doit pas changer.
 - Fonds marins : le SHOM ne donne ses altitudes qu'en image colorée et ombrée (le format brut de son serveur est vide de sens). `seabed::read` lit l'altitude dans la teinte et le relief dans la clarté ; certaines teintes couvrent plusieurs mètres. Pas de relevé à La Baule ni au large de Ploumanac'h : la profondeur y est estimée. Après une retouche, revoir Donnant (Belle-Île), Pampelonne (herbiers), Palombaggia, Nice, Biarritz, La Baule et la Seine au Pont Neuf.
 - Le niveau de la mer est celui de la photo (`seabed::tide`), sinon la plage finit en haut d'un mur.

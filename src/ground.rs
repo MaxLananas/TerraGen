@@ -1101,7 +1101,66 @@ pub fn paint(site: &Site, catalog: &Catalog, early: Early, report: Report) -> Re
             bare && !craggy(i) && rank[i] == f64::MAX && !covered[i] && !stairways.contains(&i)
         })
         .collect();
-    let coast = wild::beach(&field, site.ground, site.slope, &open, &salt, tide);
+    // Bancs de rivière et de lac, que la mer ne voit pas : la photo les montre à sec, le contour de la BD TOPO
+    // les noie et le niveau médian les couvre. Même preuve que pour la mer (nappe claire et chaude, pente douce,
+    // au bord de l'eau), mais l'amorce est toute l'eau, pas seulement la mer. Sans LiDAR HD, les altitudes
+    // sont trop fausses sur l'eau pour décider : on s'en abstient.
+    let sand_photo: Vec<bool> = tint.iter().map(|c| wild::photo_sand(*c)).collect();
+    let pool_level: Vec<i32> = water.cells.iter().map(|p| p.map_or(i32::MIN, |p| p.level)).collect();
+    let wet: Vec<bool> = water.cells.iter().map(|p| p.is_some_and(|p| !p.swimming)).collect();
+    let bank_open: Vec<bool> = (0..n)
+        .map(|i| {
+            !site.built[i]
+                && !site.coarse[i]
+                && field_of[i].is_none()
+                && !pasture[i]
+                && rank[i] == f64::MAX
+                && !covered[i]
+                && !stairways.contains(&i)
+                && (matches!(kind[i].0, Role::Soil | Role::Paved | Role::Lawn | Role::Shade) || water.cells[i].is_some())
+        })
+        .collect();
+    let banks = wild::sandbanks(&field, site.ground, site.slope, &bank_open, &sand_photo, &wet, &pool_level);
+    let mut coast = wild::beach(&field, site.ground, site.slope, &open, &salt, tide);
+    for (c, b) in coast.iter_mut().zip(&banks) {
+        *c |= *b;
+    }
+    // Un banc que le contour noie mais que le LiDAR place nettement au-dessus du niveau retenu est à sec :
+    // la photo et le relevé sont d'accord, l'eau suit le reste du contour.
+    for i in (0..n).filter(|&i| banks[i]) {
+        if let Some(p) = water.cells[i].filter(|p| !p.swimming) {
+            if !site.coarse[i] && site.ground[i] > p.level as f64 + 1. && site.slope[i] < 0.6 {
+                water.cells[i] = None;
+            }
+        }
+    }
+    // Contrôle à l'œil : `TERRAGEN_PLAGES=dossier` garde la photo satellite, les nappes de sable en jaune
+    // et les bancs retenus en magenta, l'eau en bleu.
+    if let Some(folder) = std::env::var_os("TERRAGEN_PLAGES") {
+        let up = if field.w.max(field.l) <= 900 { 3 } else { 1 };
+        let mut img = image::RgbImage::new((field.w * up) as u32, (field.l * up) as u32);
+        for i in 0..n {
+            let mut c = palette::to_srgb(tint[i]);
+            if water.cells[i].is_some() {
+                (0..3).for_each(|k| c[k] = c[k] / 3 + [30, 80, 170][k] * 2 / 3);
+            } else if sand_photo[i] {
+                (0..3).for_each(|k| c[k] = c[k] / 2 + [240, 200, 40][k] / 2);
+            }
+            if banks[i] {
+                c = [255, 0, 255];
+            }
+            for dy in 0..up {
+                for dx in 0..up {
+                    img.put_pixel(
+                        ((i % field.w) * up + dx) as u32,
+                        ((i / field.w) * up + dy) as u32,
+                        image::Rgb(c),
+                    );
+                }
+            }
+        }
+        let _ = img.save(std::path::Path::new(&folder).join("plages.png"));
+    }
     // Loin des maisons et des rues, le relief et la photo disent où sont la roche, la neige et le sable.
     let made = |i: usize| site.built[i] || rank[i] < f64::MAX && matches!(kind[i].0, Role::Road) || nature[i] == 3;
     let made: Vec<f64> = (0..n).map(|i| (made(i) && !covered[i]) as u8 as f64).collect();
@@ -1132,6 +1191,9 @@ pub fn paint(site: &Site, catalog: &Catalog, early: Early, report: Report) -> Re
     let sorted = wild::sort(&land);
     for i in 0..n {
         match sorted[i] {
+            // Un banc de photo, en pente douce au bord de l'eau, est une plage même si le relief y est
+            // un peu rugueux : sans eau dessus, il prend le dégradé unique du sable.
+            Some(_) if banks[i] && water.cells[i].is_none() => kind[i] = BEACH,
             Some(Wild::Rock) => kind[i] = ROCK,
             Some(Wild::Snow) => kind[i] = SNOW,
             Some(Wild::Sand) if craggy(i) => kind[i] = ROCK,
@@ -1144,13 +1206,14 @@ pub fn paint(site: &Site, catalog: &Catalog, early: Early, report: Report) -> Re
     // Une dune loin de l'eau est aussi une plage.
     let dunes = field.keep(&(0..n).map(|i| kind[i] == SAND && made[i] < 0.15).collect::<Vec<_>>(), 400);
     (0..n).filter(|&i| dunes[i]).for_each(|i| kind[i] = BEACH);
-    // Entre la plage et l'eau, une même pente douce, au-dessus comme au-dessous.
-    let sandy: Vec<bool> = kind.iter().map(|k| *k == BEACH).collect();
+    // Entre la plage et l'eau, une même pente douce, au-dessus comme au-dessous. Un banc encore sous
+    // le niveau retenu compte aussi : son lit est le sable, simplement peu profond.
+    let sandy: Vec<bool> = (0..n).map(|i| kind[i] == BEACH || (banks[i] && water.cells[i].is_some())).collect();
     // Distance à la colonne la plus proche, et son rang.
     let off = |mask: Vec<bool>| water::shores(&mask.iter().map(|m| !m).collect::<Vec<_>>(), field.w);
     let to_water = off(water.cells.iter().map(|p| p.is_some_and(|p| !p.swimming)).collect());
     let to_sand = off(sandy);
-    for i in (0..n).filter(|&i| salt[i]) {
+    for i in (0..n).filter(|&i| water.cells[i].is_some_and(|p| !p.swimming)) {
         if let (Some(p), Some((far, _))) = (water.cells[i].as_mut(), to_sand[i]) {
             p.dig(p.depth().min(0.5 + BEACH_SLOPE * (far - 1.)));
         }
@@ -1708,6 +1771,7 @@ pub fn paint(site: &Site, catalog: &Catalog, early: Early, report: Report) -> Re
     if kind.iter().any(|k| k.0 == Role::Water) {
         report("Choix des blocs", "fond de l'eau");
         let [lon, lat] = site.geo[n / 2];
+        let shore_far: Vec<f64> = to_sand.iter().map(|d| d.map_or(f64::MAX, |d| d.0)).collect();
         let floor = seabed::Floor {
             field: &field,
             pools: &water.cells,
@@ -1717,6 +1781,7 @@ pub fn paint(site: &Site, catalog: &Catalog, early: Early, report: Report) -> Re
             rocky: &rocky,
             warm: lat < 44. && lon > 2.5,
             sand: sand.as_ref().map_or(80., |s| s.0.color[0]),
+            shore: &shore_far,
         };
         let floor = floor.sort();
         let mut ramps: HashMap<seabed::Matter, (wild::Shore, u16)> = HashMap::new();
