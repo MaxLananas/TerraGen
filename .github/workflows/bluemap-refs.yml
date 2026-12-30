@@ -1,0 +1,29 @@
+# Télécharge les tuiles BlueMap des lieux de référence et committe les rendus
+# dans docs/bluemap-refs/ pour analyse. Manuel uniquement : les runners ont un
+# accès Internet complet, contrairement à l'environnement de développement.
+name: bluemap-refs
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  refs:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Télécharger et rendre les tuiles
+        run: python3 tools/bluemap_refs.py
+
+      - name: Commit des références
+        shell: bash
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add docs/bluemap-refs
+          if git diff --cached --quiet; then echo "Aucun fichier nouveau."; exit 0; fi
+          git commit -m "Tuiles BlueMap de référence téléchargées et rendues [skip ci]"
+          git push

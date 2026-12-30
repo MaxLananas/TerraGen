@@ -1,0 +1,242 @@
+#!/usr/bin/env python3
+"""Télécharge les tuiles BlueMap des lieux de référence (BTE France) et les rend.
+
+Lancé par le workflow `bluemap-refs` (les runners GitHub Actions ont un accès
+Internet complet ; l'environnement de développement, lui, ne joint pas le
+serveur). Les PNG rendus sont commités dans docs/bluemap-refs/ pour analyse.
+
+Formules (lues dans le code officiel BlueMap : webapp JS `Map.loadMapArea`,
+`TileLoader`, `LowresTileLoader`, `Utils.pathFromCoords` ; stockage Java
+`FileGridStorage.getItemPath`) :
+- chemins par chiffres : tuile (5026,-10273) -> x5/0/2/6/z-1/0/2/7/3
+- hires : tiles/0/...prbm, tuile = floor((coord - translate[2]) / 512)
+  (le settings du serveur donne tileSize [32,32] en chunks)
+- lowres lod1 : tiles/1/...png, tuile = floor(coord / 500)
+
+Le .prbm est un PRWM (cf. PRBMLoader.js / PRBMWriter.java) : attributs
+position (float32), normal (int8 normalisé), color (uint8), uv, ao,
+blocklight, sunlight. Le rendu colorie chaque pixel de la couleur moyenne
+des sommets du triangle horizontal supérieur qui le couvre.
+
+Analyse uniquement : ces PNG sont des références visuelles, pas des données
+de génération.
+"""
+
+import gzip
+import math
+import struct
+import sys
+import time
+import urllib.error
+import urllib.request
+import zlib
+from pathlib import Path
+
+BASE = "https://map.btefrance.fr/maps/btefrance"
+OUT = Path(__file__).resolve().parent.parent / "docs" / "bluemap-refs"
+UA = {"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36"}
+
+# Lieux de référence : nom de fichier -> (x, z) blocs BTE.
+SITES = {
+    "serpent": (2454074, -4996597),        # ancre du lien de l'utilisateur
+    "pont-du-gard": (2835378, -4450810),   # monument (l'ancre du lien est la caméra)
+    "phare-de-goury": (2573687, -5259407),
+}
+
+
+def split_path(tx, tz):
+    def sp(n):
+        return ("-" if n < 0 else "") + "/".join(str(abs(n))) + "/"
+    return ("x" + sp(tx) + "z" + sp(tz))[:-1]
+
+
+def hires_url(x, z):
+    tx, tz = math.floor((x - 2) / 512), math.floor((z - 2) / 512)
+    return f"{BASE}/tiles/0/{split_path(tx, tz)}.prbm", tx, tz
+
+
+def lowres_url(x, z):
+    tx, tz = math.floor(x / 500), math.floor(z / 500)
+    return f"{BASE}/tiles/1/{split_path(tx, tz)}.png", tx, tz
+
+
+def download(url):
+    """(octets, statut HTTP) — les 404/204 deviennent (None, code), pas une exception."""
+    for attempt in range(3):
+        try:
+            req = urllib.request.Request(url, headers=UA)
+            with urllib.request.urlopen(req, timeout=90) as r:
+                return r.read(), r.status
+        except urllib.error.HTTPError as e:
+            if e.code in (404, 204):
+                return None, e.code
+            last = e
+        except Exception as e:  # réseau : on réessaie
+            last = e
+        if attempt < 2:
+            time.sleep(2 * (attempt + 1))
+    raise RuntimeError(f"échec téléchargement {url}: {last!r}")
+
+
+def maybe_gunzip(data):
+    if data[:2] == b"\x1f\x8b":
+        return gzip.decompress(data)
+    return data
+
+
+# --- Décodage PRWM (fidèle à PRBMLoader.js) ---------------------------------
+
+ENCODING = {1: "f", 3: "b", 4: "h", 6: "i", 7: "B", 8: "H", 10: "I"}
+
+
+def parse_prwm(data):
+    version, flags = data[0], data[1]
+    if version != 1:
+        raise ValueError(f"version PRWM non gérée: {version}")
+    indexed = bool(flags >> 7 & 1)
+    indices_type = flags >> 6 & 1
+    big = bool(flags >> 5 & 1)
+    attr_count = flags & 0x1F
+    e = ">" if big else "<"
+    values_number = int.from_bytes(data[2:5], "big" if big else "little")
+    indices_number = int.from_bytes(data[5:8], "big" if big else "little")
+
+    pos = 8
+    attributes = {}
+    for _ in range(attr_count):
+        end = data.index(b"\x00", pos)
+        name = data[pos:end].decode("ascii", "replace")
+        pos = end + 1
+        aflags = data[pos]
+        pos += 1
+        cardinality = (aflags >> 4 & 0x03) + 1
+        fmt = ENCODING[aflags & 0x0F]
+        pos = -(-pos // 4) * 4  # alignement sur 4
+        count = cardinality * values_number
+        size = struct.calcsize(fmt)
+        values = struct.unpack_from(f"{e}{count}{fmt}", data, pos)
+        pos += size * count
+        attributes[name] = values
+
+    indices = None
+    if indexed:
+        pos = -(-pos // 4) * 4
+        fmt = "I" if indices_type else "H"
+        size = 4 if indices_type else 2
+        indices = struct.unpack_from(f"{e}{indices_number}{fmt}", data, pos)
+
+    groups = []
+    pos = -(-pos // 4) * 4
+    while pos + 4 <= len(data):
+        (nxt,) = struct.unpack_from(f"{e}i", data, pos)
+        pos += 4
+        if nxt == -1:
+            break
+        material, start, count = struct.unpack_from(f"{e}ii", data, pos)
+        groups.append((nxt, start, count))
+        pos += 8
+    return attributes, indices, groups
+
+
+def render_topdown(attrs):
+    """Vue de dessus : chaque pixel prend la couleur du triangle horizontal supérieur."""
+    pos = attrs["position"]
+    nrm = attrs["normal"]
+    col = attrs["color"]
+    nverts = len(pos) // 3
+    xs, zs = pos[0::3], pos[2::3]
+    x0, x1, z0, z1 = min(xs), max(xs), min(zs), max(zs)
+    w, h = max(1, round(x1 - x0)), max(1, round(z1 - z0))
+    img = bytearray(w * h * 3)  # noir = vide
+
+    tris = []
+    for t in range(0, nverts - 2, 3):
+        # normal.y du premier sommet (int8, échelle 127) : face supérieure ?
+        if nrm[t * 3 + 1] < 89:  # ~0.7 : plats et pentes douces
+            continue
+        y = pos[t * 3 + 1]
+        if pos[(t + 1) * 3 + 1] != y or pos[(t + 2) * 3 + 1] != y:
+            continue  # pas horizontal
+        tris.append((y, t))
+    tris.sort()  # du plus bas au plus haut : le plus haut gagne
+
+    for _y, t in tris:
+        ax, az = pos[t * 3] - x0, pos[t * 3 + 2] - z0
+        bx, bz = pos[(t + 1) * 3] - x0, pos[(t + 1) * 3 + 2] - z0
+        cx, cz = pos[(t + 2) * 3] - x0, pos[(t + 2) * 3 + 2] - z0
+        r = (col[t * 3] + col[(t + 1) * 3] + col[(t + 2) * 3]) // 3
+        g = (col[t * 3 + 1] + col[(t + 1) * 3 + 1] + col[(t + 2) * 3 + 1]) // 3
+        b = (col[t * 3 + 2] + col[(t + 1) * 3 + 2] + col[(t + 2) * 3 + 2]) // 3
+        denom = (bz - cz) * (ax - cx) + (cx - bx) * (az - cz)
+        if denom == 0:
+            continue
+        for pz in range(max(0, math.floor(min(az, bz, cz))), min(h, math.ceil(max(az, bz, cz)))):
+            for px in range(max(0, math.floor(min(ax, bx, cx))), min(w, math.ceil(max(ax, bx, cx)))):
+                qx, qz = px + 0.5, pz + 0.5
+                w0 = ((bz - cz) * (qx - cx) + (cx - bx) * (qz - cz)) / denom
+                w1 = ((cz - az) * (qx - cx) + (ax - cx) * (qz - cz)) / denom
+                w2 = 1.0 - w0 - w1
+                if w0 >= -1e-9 and w1 >= -1e-9 and w2 >= -1e-9:
+                    o = (pz * w + px) * 3
+                    img[o], img[o + 1], img[o + 2] = r, g, b
+    return w, h, bytes(img)
+
+
+def write_png(path, w, h, rgb):
+    def chunk(kind, payload):
+        return struct.pack(">I", len(payload)) + kind + payload + struct.pack(">I", zlib.crc32(kind + payload))
+    raw = b"".join(b"\x00" + rgb[y * w * 3:(y + 1) * w * 3] for y in range(h))
+    ihdr = struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)
+    path.write_bytes(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(raw, 6)) + chunk(b"IEND", b""))
+
+
+def main():
+    OUT.mkdir(parents=True, exist_ok=True)
+    manifest = ["Tuiles BlueMap BTE France — téléchargées par tools/bluemap_refs.py", ""]
+    ok = 0
+    for name, (x, z) in SITES.items():
+        # Hires (.prbm, repli .prbm.gz)
+        url, tx, tz = hires_url(x, z)
+        raw, status = download(url)
+        if raw is None:
+            raw, status2 = download(url + ".gz")
+            if raw is not None:
+                url, status = url + ".gz", status2
+        if raw is None:
+            manifest.append(f"{name} hires tuile ({tx},{tz}) : ABSENTE ({url})")
+            print(f"{name} hires : absente")
+        else:
+            data = maybe_gunzip(raw)
+            attrs, _idx, _grp = parse_prwm(data)
+            w, h, rgb = render_topdown(attrs)
+            dest = OUT / f"{name}-hires.png"
+            write_png(dest, w, h, rgb)
+            manifest.append(
+                f"{name} hires tuile ({tx},{tz}) : {url} -> {dest.name} "
+                f"({w}x{h}, {len(raw)} o téléchargés, {dest.stat().st_size} o PNG)"
+            )
+            print(f"{name} hires : {dest.name} ({w}x{h})")
+            ok += 1
+        time.sleep(0.3)
+
+        # Lowres lod1 (.png tel quel)
+        url, tx, tz = lowres_url(x, z)
+        raw, status = download(url)
+        if raw is None or not raw.startswith(b"\x89PNG"):
+            manifest.append(f"{name} lowres tuile ({tx},{tz}) : ABSENTE ou non-PNG ({url}, HTTP {status})")
+            print(f"{name} lowres : absente/non-PNG")
+        else:
+            dest = OUT / f"{name}-lowres.png"
+            dest.write_bytes(raw)
+            manifest.append(f"{name} lowres tuile ({tx},{tz}) : {url} -> {dest.name} ({len(raw)} o)")
+            print(f"{name} lowres : {dest.name} ({len(raw)} o)")
+            ok += 1
+        time.sleep(0.3)
+
+    (OUT / "MANIFEST.txt").write_text("\n".join(manifest) + "\n", encoding="utf-8")
+    print(f"{ok} tuile(s) récupérée(s). Manifest : {OUT / 'MANIFEST.txt'}")
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
