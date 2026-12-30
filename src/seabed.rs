@@ -403,7 +403,7 @@ impl Floor<'_> {
                 // Le banc à sec sur la photo se prolonge sous l'eau, peu profond : même matière, à peine
                 // foncée. Sans plage ni banc à portée, le lit reste limoneux comme avant.
                 if depth <= 3.5 && self.shore[i] <= 6. + 4. * depth {
-                    return Some((Matter::Sand, (self.sand - 6. - 3. * depth + 8. * wave + 4. * wide).max(48.)));
+                    return Some((Matter::Sand, (self.sand - 9. - 3. * depth + 8. * wave + 4. * wide).max(48.)));
                 }
                 return Some((Matter::Mud, 60. - 4.2 * depth + 12. * wave + 8. * wide));
             }

@@ -285,6 +285,8 @@ pub fn catalog(reg: &Registry) -> Result<Catalog> {
                 "" => vec![],
                 "snowy=false" => vec![("snowy".into(), "false".into())],
                 k if k.starts_with("axis=") && !k.contains(',') => vec![("axis".into(), k[5..].into())],
+                // Sable suspect (texturing BTE du Serpent d'océan) : ses états dusted mouchettent le sable sec.
+                k if k.starts_with("dusted=") && !k.contains(',') => vec![("dusted".into(), k[7..].into())],
                 _ => continue,
             };
             let geom = reg.geom(reg.state_id(&format!("minecraft:{id}"), props));

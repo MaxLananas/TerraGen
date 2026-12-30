@@ -206,7 +206,9 @@ pub fn shore(blocks: &[Block], photo: Lab) -> Option<Shore<'_>> {
         // Sable blanc de Corse ou de Bretagne.
         [photo[0].clamp(84., 88.), 0., 4.]
     } else {
-        [photo[0].clamp(68., 84.), (1.3 * photo[1]).clamp(0.4, 0.8), (2. * photo[2]).clamp(7., 8.)]
+        // Sec clair, comme le sable posé par les builders BTE (tuiles du Serpent d'océan et du Gardon,
+        // docs/bluemap-bte-france.md) : quasi blanc cassé, pas la moyenne de la photo.
+        [photo[0].clamp(72., 88.), (1.3 * photo[1]).clamp(0.4, 0.8), (2. * photo[2]).clamp(7., 8.)]
     };
     let near = |b: &&Block, gap: f64| (b.color[1] - color[1]).hypot(b.color[2] - color[2]) < gap;
     // Le sable de la photo est moucheté (grains, coquilles, sable mouillé) : un bloc un peu grainé de la même
@@ -216,7 +218,7 @@ pub fn shore(blocks: &[Block], photo: Lab) -> Option<Shore<'_>> {
         b.motif < if pebbles { 5. } else { 8. } && (pebbles || b.grain < 7.) && !shiny(b) && !built(b)
     };
     // Du sable sec au sable mouillé, puis au fond de l'eau.
-    let range = |b: &&Block| (color[0] - 38. ..color[0] + 8.).contains(&b.color[0]);
+    let range = |b: &&Block| (color[0] - 44. ..color[0] + 8.).contains(&b.color[0]);
     let same = |gap: f64| blocks.iter().filter(|b| plain(b) && range(b) && near(b, gap)).collect::<Vec<_>>();
     let ramp = if pebbles {
         let close = [1.5, 2.2, 3., 4.5].into_iter().map(same).find(|v| v.len() >= 6)?;
@@ -233,7 +235,8 @@ pub fn shore(blocks: &[Block], photo: Lab) -> Option<Shore<'_>> {
     } else if pale {
         color[0] - 3.
     } else {
-        (color[0] - 13.).max(73.)
+        // Liseré mouillé sombre et fin au bord de l'eau, vu sur les tuiles BTE.
+        (color[0] - 16.).max(62.)
     };
     (!ramp.is_empty()).then_some(Shore { color, blocks: ramp, pebbles, wet })
 }
@@ -419,6 +422,27 @@ mod tests {
         let found = shore(&blocks, [82., 0.3, 7.5]).unwrap();
         assert!(found.blocks.iter().any(|b| b.state.contains("grainy")), "le grainé entre");
         assert!(!found.blocks.iter().any(|b| b.state.contains("pink")), "la teinte reste seule juge");
+    }
+
+    #[test]
+    fn le_lisere_mouille_descend_bas() {
+        // Style observé sur les tuiles BTE (Serpent d'océan, Gardon) : sable sec clair, liseré mouillé sombre.
+        let block = |name: &str, color: Lab| Block {
+            state: format!("minecraft:{name}"),
+            color,
+            grain: 3.,
+            motif: 2.,
+            uniform: true,
+        };
+        let blocks = [
+            block("sand", [82., 0.3, 7.5]),
+            block("pale_sand", [76., 0.4, 7.6]),
+            block("wet_sand", [72., 0.8, 7.2]),
+            block("dark_sand", [64., 0.8, 7.4]),
+        ];
+        let found = shore(&blocks, [82., 0.3, 7.5]).unwrap();
+        assert!(found.color[0] >= 80., "le sec reste clair ({})", found.color[0]);
+        assert!(found.wet <= 67., "le mouillé descend nettement sous le sec (plancher {})", found.wet);
     }
 
     #[test]

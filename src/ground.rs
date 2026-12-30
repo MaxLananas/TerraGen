@@ -1747,10 +1747,11 @@ pub fn paint(site: &Site, catalog: &Catalog, early: Early, report: Report) -> Re
             }
             let light = {
                 let seen = if support[i] > 1. { (near[i] - photo[0]).clamp(-10., 5.) } else { 0. };
-                // La dernière vague mouille le bas de la plage.
+                // La dernière vague mouille le bas de la plage : liseré sombre d'un à trois blocs,
+                // comme sur les tuiles BTE du Serpent d'océan et du Gardon (docs/bluemap-bte-france.md).
                 let above = relief.height[i] - tide + 0.8 * wave;
-                let wet = if coast[i] { ((1.1 - above) / 0.8).clamp(0., 1.) } else { 0. };
-                (shore.color[0] + 0.8 * seen + 4. * wave - 9. * wet).max(shore.wet)
+                let wet = if coast[i] { ((1.7 - above) / 1.2).clamp(0., 1.) } else { 0. };
+                (shore.color[0] + 0.8 * seen + 4. * wave - 13. * wet).max(shore.wet)
             };
             out.cells[i] = first + shore.pick(light, chance) as u16;
         }
