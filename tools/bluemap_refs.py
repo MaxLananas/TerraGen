@@ -16,16 +16,17 @@ Formules (lues dans le code officiel BlueMap : webapp JS `Map.loadMapArea`,
 `FileGridStorage.getItemPath`) :
 - chemins par chiffres : tuile (5026,-10273) -> x5/0/2/6/z-1/0/2/7/3
 - lowres lod1 : tiles/1/...png, tuile = floor(coord / 500)  (vérifié : HTTP 200)
-- hires : tiles/0/...prbm — l'unité de tuile du serveur est incertaine
-  (settings tileSize [32,32] : chunks×16=512 ? blocs=32 ?). À 512 blocs,
-  toutes les tuiles sondées répondent 204 vide, Montmartre compris. Le
-  script sonde donc les unités candidates sur Montmartre et, si l'une
-  répond, télécharge une mosaïque hires par site.
+- hires : tiles/0/...prbm en tuiles de 32 BLOCS (le settings [32,32] du
+  serveur est en blocs dans la génération déployée ; à 512 blocs tout
+  répond 204, y compris Montmartre — vérifié par sonde le 30/12/2026).
+  translate [2,2] du settings appliqué comme dans le code du viewer.
 
 Le .prbm est un PRWM (cf. PRBMLoader.js / PRBMWriter.java) : attributs
 position (float32), normal (int8 normalisé), color (uint8), uv, ao,
 blocklight, sunlight. Le rendu colorie chaque pixel de la couleur moyenne
-des sommets du triangle horizontal supérieur qui le couvre.
+des sommets du triangle horizontal supérieur qui le couvre. Si le décodage
+échoue sur la tuile sondée, les .prbm bruts sont sauvés dans
+docs/bluemap-refs/raw/ pour débugage hors CI (et les mosaïques sont sautées).
 
 Analyse uniquement : ces PNG sont des références visuelles, pas des données
 de génération.
@@ -208,10 +209,10 @@ def write_png(path, w, h, rgb):
     path.write_bytes(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(raw, 6)) + chunk(b"IEND", b""))
 
 
-# --- Hires : sonde d'unités puis mosaïque si une unité répond ----------------
+# --- Hires : sonde d'unité, test de décodage, mosaïque -----------------------
 
 def hires_try(x, z, unite, translate):
-    """Essaie les deux suffixes pour une cellule ; (octets|None, url, info)."""
+    """Essaie les deux suffixes pour la cellule contenant (x,z)."""
     tx = math.floor((x - translate) / unite)
     tz = math.floor((z - translate) / unite)
     base = f"{BASE}/tiles/0/{split_path(tx, tz)}"
@@ -224,21 +225,41 @@ def hires_try(x, z, unite, translate):
 
 
 def probe_hires(manifest):
-    """Cherche l'unité de tuile hires sur Montmartre (startPos, zone sûre)."""
+    """Cherche l'unité sur Montmartre et teste le décodage immédiatement.
+
+    Retourne (unite, translate, brut, decodage_ok) ou None si rien ne répond.
+    """
     x, z = SITES["montmartre-temoin"]
-    candidates = [(512, 2), (32, 2), (32, 0), (256, 2), (1024, 2)]
-    for unite, tr in candidates:
+    for unite, tr in [(512, 2), (32, 2), (32, 0), (256, 2), (1024, 2)]:
         raw, url, info = hires_try(x, z, unite, tr)
-        manifest.append(f"sonde hires Montmartre unité={unite} translate={tr} : "
-                        f"{'TROUVÉE ' if raw else 'absente '}{info} {url}"
-                        + (f" ({len(raw)} o)" if raw else ""))
-        if raw:
-            return unite, tr, raw
-        time.sleep(0.3)
+        if not raw:
+            manifest.append(f"sonde hires Montmartre unité={unite} translate={tr} : absente {info} {url}")
+            time.sleep(0.3)
+            continue
+        try:
+            parse_prwm(maybe_gunzip(raw))
+            manifest.append(f"sonde hires Montmartre unité={unite} translate={tr} : TROUVÉE {info} ({len(raw)} o) {url} — décodage OK")
+            return unite, tr, raw, True
+        except Exception:
+            manifest.append(f"sonde hires Montmartre unité={unite} translate={tr} : TROUVÉE {info} ({len(raw)} o) {url} — DÉCODAGE ÉCHOUE\n"
+                            + traceback.format_exc(limit=4))
+            return unite, tr, raw, False
     return None
 
 
-def hires_mosaic(name, x, z, unite, translate, first_raw, manifest):
+def save_raw(name, x, z, unite, translate, manifest):
+    """Sauve le .prbm brut d'un site dans raw/ pour débugage hors CI."""
+    raw, url, info = hires_try(x, z, unite, translate)
+    if not raw:
+        manifest.append(f"{name} hires brut : absent ({info})")
+        return
+    dest = OUT / "raw" / f"{name}.prbm"
+    dest.parent.mkdir(exist_ok=True)
+    dest.write_bytes(raw)
+    manifest.append(f"{name} hires brut sauvé : docs/bluemap-refs/raw/{name}.prbm ({len(raw)} o, {info})")
+
+
+def hires_mosaic(name, x, z, unite, translate, manifest):
     """Tuiles couvrant ~384×384 blocs autour du point, rendues et assemblées."""
     span = 384
     tx0 = math.floor((x - span // 2 - translate) / unite)
@@ -246,6 +267,7 @@ def hires_mosaic(name, x, z, unite, translate, first_raw, manifest):
     n = math.ceil(span / unite)
     cells = {}
     got = 0
+    reported = False
     for j in range(n):
         for i in range(n):
             tx, tz = tx0 + i, tz0 + j
@@ -263,7 +285,9 @@ def hires_mosaic(name, x, z, unite, translate, first_raw, manifest):
                 cells[(i, j)] = (w, h, rgb)
                 got += 1
             except Exception:
-                manifest.append(f"{name} hires mosaïque tuile ({tx},{tz}) : décodage échoué")
+                if not reported:
+                    manifest.append(f"{name} hires mosaïque tuile ({tx},{tz}) : décodage échoué\n" + traceback.format_exc(limit=4))
+                    reported = True
             time.sleep(0.15)
     if not cells:
         manifest.append(f"{name} hires mosaïque : aucune tuile décodable")
@@ -289,16 +313,21 @@ def main():
     _raw, info = download(f"{BASE}/settings.json")
     manifest += [f"sonde settings.json : {info}", ""]
 
-    # Hires d'abord : trouver l'unité, puis rendre les mosaïques.
+    # Hires : sonde + test de décodage, puis mosaïques (ou brutes pour debug).
     found = probe_hires(manifest)
     manifest.append("")
     if found:
-        unite, tr, _raw0 = found
-        for name, (x, z) in SITES.items():
-            got = hires_mosaic(name, x, z, unite, tr, _raw0, manifest)
-            if got:
-                ok += 1
-            time.sleep(0.3)
+        unite, tr, _raw0, decode_ok = found
+        if decode_ok:
+            for name, (x, z) in SITES.items():
+                if hires_mosaic(name, x, z, unite, tr, manifest):
+                    ok += 1
+                time.sleep(0.3)
+        else:
+            manifest.append("décodage impossible en CI : bruts sauvés pour débugage local, mosaïques sautées")
+            for name, (x, z) in SITES.items():
+                save_raw(name, x, z, unite, tr, manifest)
+                time.sleep(0.3)
     else:
         manifest.append("hires : aucune unité candidate ne répond (204 partout) — le serveur ne sert pas de .prbm")
 
