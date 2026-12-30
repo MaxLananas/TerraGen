@@ -1,0 +1,39 @@
+Tuiles BlueMap BTE France — téléchargées par tools/bluemap_refs.py
+
+sonde settings.json : HTTP 200
+
+serpent hires tuile (4793,-9759) : téléchargée (HTTP 204) mais DÉCODAGE ÉCHOUE
+Traceback (most recent call last):
+  File "/home/runner/work/TerraGen/TerraGen/tools/bluemap_refs.py", line 224, in main
+    attrs, _idx, _grp = parse_prwm(maybe_gunzip(raw))
+                        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/runner/work/TerraGen/TerraGen/tools/bluemap_refs.py", line 101, in parse_prwm
+    version, flags = data[0], data[1]
+                     ~~~~^^^
+IndexError: index out of range
+
+serpent lowres tuile (4908,-9994) : HTTP 200 (60033 o) https://map.btefrance.fr/maps/btefrance/tiles/1/x4/9/0/8/z-9/9/9/4.png -> serpent-lowres.png
+pont-du-gard hires tuile (5537,-8693) : téléchargée (HTTP 204) mais DÉCODAGE ÉCHOUE
+Traceback (most recent call last):
+  File "/home/runner/work/TerraGen/TerraGen/tools/bluemap_refs.py", line 224, in main
+    attrs, _idx, _grp = parse_prwm(maybe_gunzip(raw))
+                        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/runner/work/TerraGen/TerraGen/tools/bluemap_refs.py", line 101, in parse_prwm
+    version, flags = data[0], data[1]
+                     ~~~~^^^
+IndexError: index out of range
+
+pont-du-gard lowres tuile (5670,-8902) : HTTP 200 (275937 o) https://map.btefrance.fr/maps/btefrance/tiles/1/x5/6/7/0/z-8/9/0/2.png -> pont-du-gard-lowres.png
+phare-de-goury hires tuile (5026,-10273) : téléchargée (HTTP 204) mais DÉCODAGE ÉCHOUE
+Traceback (most recent call last):
+  File "/home/runner/work/TerraGen/TerraGen/tools/bluemap_refs.py", line 224, in main
+    attrs, _idx, _grp = parse_prwm(maybe_gunzip(raw))
+                        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/runner/work/TerraGen/TerraGen/tools/bluemap_refs.py", line 101, in parse_prwm
+    version, flags = data[0], data[1]
+                     ~~~~^^^
+IndexError: index out of range
+
+phare-de-goury lowres tuile (5147,-10519) : HTTP 200 (22134 o) https://map.btefrance.fr/maps/btefrance/tiles/1/x5/1/4/7/z-1/0/5/1/9.png -> phare-de-goury-lowres.png
+
+3 tuile(s) récupérée(s) et rendue(s).
