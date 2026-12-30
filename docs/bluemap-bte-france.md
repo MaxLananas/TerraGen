@@ -92,63 +92,46 @@ Lecture :
 - `startPos` : point de vue d'ouverture (secteur Montmartre, cf. section 4).
 - Vues perspective, plate et vol libre toutes actives.
 
-## 6. Tuiles : formule exacte (code officiel) et URLs des lieux de référence
+## 6. Tuiles : formule exacte et téléchargement réel
 
-Les deux moitiés du projet BlueMap concordent, lues dans le code source
-officiel (dépôt `BlueMap-Minecraft/BlueMap`, cloné et lu pour cette analyse) :
+Les deux moitiés du projet BlueMap concordent (code officiel lu dans le
+dépôt `BlueMap-Minecraft/BlueMap`) :
 
 - **Écriture** (plugin Java — `FileMapStorage`, `FileGridStorage.getItemPath`) :
-  hires sous `tiles/0/` en `.prbm` (suffixe `.gz` si compression activée),
-  lowres sous `tiles/<lod>/` en `.png`. Le chemin encode les coordonnées de
-  tuile chiffre par chiffre : la chaîne `"x" + tx + "z" + tz` est découpée
-  après chaque chiffre, chaque fragment devient un dossier, le dernier est le
-  nom du fichier. Ex. tuile (5026, −10273) → `x5/0/2/6/z-1/0/2/7/3.prbm`.
+  hires sous `tiles/0/` en `.prbm`, lowres sous `tiles/<lod>/` en `.png`.
+  Le chemin encode les coordonnées de tuile chiffre par chiffre : la chaîne
+  `"x" + tx + "z" + tz` est découpée après chaque chiffre, chaque fragment
+  devient un dossier, le dernier est le nom du fichier.
 - **Lecture** (webapp JS — `Map.loadMapArea`, `TileLoader`, `LowresTileLoader`,
-  `Utils.pathFromCoords`/`splitNumberToPath`, même découpage par chiffres) :
-  - hires : `tx = floor((x − translate.x) / tileSize.x)`. Le `settings.json`
-    du serveur donne `tileSize [32,32]` : c'est le format historique BlueMap,
-    en **chunks** — 32 chunks = 512 blocs par tuile, avec `translate [2,2]`
-    lui aussi issu du settings. (La branche de développement actuelle du
-    webapp est en migration de format sur ce point ; pour le couple
-    plugin/webapp déployé sur ce serveur, dont le settings est en chunks,
-    l'unité des tuiles sur disque est 512 blocs — seule lecture cohérente avec
-    une carte fonctionnelle.)
-  - lowres : `tx = floor(x / (500 × 5^(lod−1)))`, lod 1 à 3 — 500 blocs/tuile
-    en lod1, ×5 par niveau.
+  `Utils.pathFromCoords`) : lowres `tx = floor(x / (500 × 5^(lod−1)))` ;
+  hires `tx = floor((x − translate.x) / tileSize.x)` avec les valeurs du
+  `settings.json` servi (`tileSize [32,32]`, `translate [2,2]`).
 
-URLs calculées pour les lieux de référence (tuile contenant le point ;
-préfixe commun `https://map.btefrance.fr/maps/btefrance`) :
+**Vérifié par téléchargement réel** (job `mode=bluemap` de `build.yml`, sur
+runners GitHub Actions — l'environnement de développement ne joint pas le
+serveur et son fetch web rejette les binaires ; les journaux du job ne sont
+pas lisibles depuis le sandbox, le script écrit donc tout dans
+`docs/bluemap-refs/MANIFEST.txt`) :
 
-| Lieu | Hires (`.prbm`, à rendre via le viewer) | Lowres lod1 (`.png`, ouvrable comme image) |
-|---|---|---|
-| Serpent d'océan | `tiles/0/x4/7/9/3/z-9/7/5/9.prbm` | `tiles/1/x4/9/0/8/z-9/9/9/4.png` |
-| Pont du Gard | `tiles/0/x5/5/3/7/z-8/6/9/3.prbm` | `tiles/1/x5/6/7/0/z-8/9/0/2.png` |
-| Phare de Goury | `tiles/0/x5/0/2/6/z-1/0/2/7/3.prbm` | `tiles/1/x5/1/4/7/z-1/0/5/1/9.png` |
+- **Lowres lod1** : toutes les tuiles sondées répondent HTTP 200 (grilles
+  3×3 complètes aux 4 sites). PNG dans `docs/bluemap-refs/`
+  (`*-lowres.png`, `*-lowres3x3.png`).
+- **Hires** : à l'unité 512 blocs, tout répond HTTP 204 vide — Montmartre
+  compris. À l'unité **32 blocs** (le `tileSize [32,32]` du settings est en
+  blocs dans la génération déployée du serveur), les `.prbm` existent
+  partout (144/144 par mosaïque). Décodés par `tools/bluemap_refs.py`
+  (parseur PRWM fidèle à `PRBMLoader.js`, format vérifié sur fichiers réels)
+  et rendus en `docs/bluemap-refs/*-hires.png` (mosaïques ~384×384 blocs
+  autour des points de la section 3). Mes premiers essais devinaient
+  `x5028/z-10272` sans découpage par chiffres : doublement faux.
 
-Lod2/lod3 par la même formule (ex. Goury : `tiles/2/x1/0/2/9/z-2/1/0/4.png`,
-`tiles/3/x2/0/5/z-4/2/1.png`). Mes premiers essais devinaient
-`tiles/1/x1116/z-1769.png` et `tiles/0/x5028/z-10272.prbm` : ni le découpage
-par chiffres ni les coordonnées de tuile n'étaient bons — d'où les 500.
-
-**Récupération depuis cet environnement : limite démontrée, pas devinée.**
-Le sandbox ne joint pas le serveur en direct (réseau limité à
-GitHub/PyPI/npm ; curl vers `map.btefrance.fr` = échec SSL, y compris sur le
-`settings.json` pourtant fetchable). Tout passe donc par l'outil de fetch
-web, dont le comportement a été calibré par contrôles :
-
-- fichier texte existant (`settings.json`) → contenu rendu ;
-- fichier texte inexistant (contrôle inventé) → erreur générique ;
-- **tout contenu binaire → HTTP 500**, qu'il existe (icône POI
-  `assets/icons/yellow.png`, certaine) ou non (icône inventée), y compris les
-  tuiles aux URLs ci-dessus, testées une à une.
-
-Le fetch rejette donc les binaires sans distinguer existence et absence : il
-ne peut ni confirmer ni montrer une tuile. Les URLs ci-dessus sont calculées
-depuis le code officiel et les settings réels du serveur — formule certaine,
-contenu non observé ici. Les PNG lowres s'ouvrent directement comme images
-dans un navigateur ; pour les `.prbm`, passer par les ancres du viewer
-(section 3). L'observation directe des tuiles exige un navigateur réel
-(WebGL) ou un accès réseau direct au serveur.
+Limite du rendu hires maison : il colore les faces supérieures par
+l'attribut `color` du PRBM, sans appliquer `ao`/`sunlight`/`blocklight`
+(le viewer les applique dans son shader) — couleurs légèrement plus
+claires/plates qu'à l'écran. Le rendu du serveur est aussi partiel : hors
+zones construites/rendues, le fond lowres est une couleur unie (cyan,
+magenta ou noir selon la passe) et le terrain généré nu est vert olive
+uniforme.
 
 ## 7. Points d'intérêt observés
 
@@ -210,3 +193,65 @@ Références fournies par l'utilisateur :
   comme candidats « sable moucheté » est le prochain pas — mais seulement
   après validation visuelle sur captures, pas à l'aveugle : un bloc à face
   supérieure très marquée peut aussi salir une plage au lieu de la texter.
+
+## 10. Observations sur les tuiles réelles (téléchargées le 30/12/2026)
+
+Rendus dans `docs/bluemap-refs/` (lowres 3×3 = 1500×1500 blocs ; hires =
+mosaïques ~384×384 autour des points de la section 3). Voir la limite de
+rendu en section 6 (hires sans éclairage du viewer).
+
+**Serpent d'océan, Saint-Brevin** (`serpent-lowres3x3.png`, `serpent-hires.png`) :
+
+- Plage de sable sec très large (15 à 30 blocs), plate, rendue quasi blanc
+  cassé dans le modèle du serveur.
+- Liseré de rivage sombre et continu (brun foncé, 1 à 3 blocs) entre le
+  sable sec et l'eau : la ligne de sable mouillé.
+- Le Serpent repose sur le sable plat au pied de la dune, côté eau peu
+  profonde ; son squelette clair se distingue dans l'eau.
+- Derrière la plage : dune végétalisée, puis le tissu pavillonnaire de
+  Saint-Brevin.
+
+**Pont du Gard, rive du Gardon** (`pont-du-gard-lowres3x3.png`, `pont-du-gard-hires.png`) :
+
+- Grande nappe de sable sec clair sur la rive sud, entre la berge
+  végétalisée et l'eau : le modèle exact d'un banc de rivière tel que le
+  rework TerraGen le détecte sur la photo (clair, chaud, pente douce,
+  bordé de végétation).
+- Eau turquoise peu profonde au contact du banc, bleu soutenu au centre du
+  chenal.
+- Le pont traverse la rivière en diagonale ; la garrigue borde le sable à
+  quelques blocs de la berge, sans transition herbeuse large.
+
+**Pointe de Goury / Casquets** (`phare-de-goury-lowres3x3.png`, `phare-de-goury-hires.png`) :
+
+- La zone de Goury elle-même est très peu construite sur le serveur :
+  terrain généré nu (vert uniforme) et village sommaire — le phare
+  n'apparaît pas en détail dans les tuiles récupérées. Les textures
+  « rocher et sable » espérées à Goury ne sont donc pas observables
+  directement dans ce rendu.
+- Au large au nord-ouest, l'archipel des Casquets est rendu : rochers
+  déchiquetés clairs (blanc cassé dans le rendu hires sans éclairage ;
+  ocre dans le lowres ombré) sur mer bleu marine. C'est la référence de
+  roche côtière réellement présente sur le serveur.
+- Mer profonde bleu marine uniforme autour de la Hague ; côte en vert
+  olive (terrain généré nu).
+
+**Montmartre (témoin)** (`montmartre-temoin-lowres3x3.png`, `montmartre-temoin-hires.png`) :
+
+- Tissu urbain complet et continu aux deux niveaux : toits en vert-gris
+  moyen uniforme, rues blanc cassé, contours de parcelles. Confirme que
+  le rendu est complet sur les secteurs construits — les 204 à 512 blocs
+  et les zones vides à Goury sont des faits du serveur, pas des erreurs
+  de formule.
+
+**Enseignements pour le style plage TerraGen** (à valider par captures du
+générateur avant tout durcissement) :
+
+- Le sable sec *choisi par les builders BTE* est plus clair (quasi blanc
+  cassé) que la moyenne du sable photographique ; le dégradé
+  caractéristique est sable sec clair → liseré mouillé sombre et fin → eau.
+- Le banc du Gardon valide le modèle du rework : nappe claire en berge
+  végétalisée, eau peu profonde au contact.
+- Ces observations portent sur le *rendu* du serveur (couleur moyenne des
+  blocs ; hires sans l'éclairage du viewer) : elles orientent les teintes,
+  elles ne remplacent pas la validation visuelle de nos propres rendus.
