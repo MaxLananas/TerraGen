@@ -7,6 +7,13 @@ on:
     branches: [main, 'arena/**']
   pull_request:
   workflow_dispatch:
+    inputs:
+      mode:
+        description: "test = la suite habituelle ; bluemap = télécharger les tuiles de référence BlueMap"
+        type: choice
+        options: [test, bluemap]
+        default: test
+        required: false
 
 concurrency:
   group: build-${{ github.ref }}
@@ -27,6 +34,8 @@ env:
 
 jobs:
   test:
+    # En mode bluemap, seul le téléchargement des tuiles tourne.
+    if: ${{ inputs.mode != 'bluemap' }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v5
@@ -80,3 +89,32 @@ jobs:
           # Preuve visible que les tests ont bien tourné.
           awk '/^test result/ { ok += $4; ko += $6 } END { print "::notice::" ok + 0 " tests réussis, " ko + 0 " échoués" }' test.log
           exit "$status"
+
+  # Références BlueMap : les runners GitHub ont un accès Internet complet vers
+  # map.btefrance.fr, contrairement à l'environnement de développement (réseau
+  # limité, fetch aveugle aux binaires). Télécharge les tuiles des lieux de
+  # référence, les rend (tools/bluemap_refs.py) et committe les PNG dans
+  # docs/bluemap-refs/. Déclenché à la main avec mode=bluemap ; le push du bot
+  # (jeton GITHUB_TOKEN) ne relance pas la CI. Ce job vit ici plutôt que dans
+  # son propre fichier parce que GitHub n'enregistre pas un workflow créé sur
+  # une branche non par défaut.
+  bluemap-refs:
+    if: ${{ inputs.mode == 'bluemap' }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Télécharger et rendre les tuiles
+        run: python3 tools/bluemap_refs.py
+
+      - name: Commit des références
+        shell: bash
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add docs/bluemap-refs
+          if git diff --cached --quiet; then echo "Aucun fichier nouveau."; exit 0; fi
+          git commit -m "Tuiles BlueMap de référence téléchargées et rendues [skip ci]"
+          git push
