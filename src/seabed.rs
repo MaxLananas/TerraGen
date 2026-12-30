@@ -606,20 +606,23 @@ mod tests {
         let n = 400;
         let pools = vec![Some(Pool { level: 10, bed: 8, half: false, swimming: false }); n];
         let (salt, photo, rocky) = (vec![false; n], vec![[0.; 3]; n], vec![false; n]);
-        let floor = |shore: &[f64]| Floor {
-            field: &field,
-            pools: &pools,
-            salt: &salt,
-            bed: None,
-            photo: &photo,
-            rocky: &rocky,
-            warm: false,
-            sand: 80.,
-            shore,
+        let sorted = |shore: &[f64]| {
+            Floor {
+                field: &field,
+                pools: &pools,
+                salt: &salt,
+                bed: None,
+                photo: &photo,
+                rocky: &rocky,
+                warm: false,
+                sand: 80.,
+                shore,
+            }
+            .sort()
         };
-        let near = floor(&vec![1.; n]).sort();
+        let near = sorted(&vec![1.; n]);
         assert!(near.iter().any(|m| m.is_some_and(|(m, _)| m == Matter::Sand)), "près du banc, du sable");
-        let far = floor(&vec![f64::MAX; n]).sort();
+        let far = sorted(&vec![f64::MAX; n]);
         assert!(far.iter().all(|m| m.is_none_or(|(m, _)| m != Matter::Sand)), "loin du banc, pas de sable");
     }
 
